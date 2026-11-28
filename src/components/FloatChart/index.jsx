@@ -144,9 +144,8 @@ class FloatCart extends Component {
           <div className="float-cart__shelf-container">
             {products}
             {!products.length && (
-              <p className="shelf-empty">
-                Add some products in the bag <br />
-                :)
+              <p className="shelf-empty" data-testid="cart-empty-state">
+                Your bag is empty — add some products to get started.
               </p>
             )}
           </div>
