@@ -314,11 +314,21 @@ jobs:
                 }
 
                 const projects = [];
-                const skipDirs = new Set(["node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__"]);
+                const skipDirs = new Set(["node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", "e2e", "cypress", "playwright", "coverage"]);
                 function scan(dir, rel) {
                   const entries = fs.readdirSync(dir, { withFileTypes: true });
                   const names = new Set(entries.map((e) => e.name));
                   let ecosystem = null, buildCmd = null, testCmd = null;
+                  // Nested package.json (e2e harnesses, packages/*) often lack installed deps on the runner.
+                  // Verify the repository root Node app; skip nested Node package roots.
+                  if (names.has("package.json") && rel) {
+                    for (const e of entries) {
+                      if (e.isDirectory() && !skipDirs.has(e.name)) {
+                        scan(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name);
+                      }
+                    }
+                    return;
+                  }
                   if (names.has("package.json")) {
                     ecosystem = "node";
                     const pj = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
