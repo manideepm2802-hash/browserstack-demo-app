@@ -243,9 +243,8 @@ jobs:
                 throw new Error(`Acquire failed: ${acqRes.status} ${(acqData && (acqData.error || acqData.reason)) || "unauthorized"}`);
               }
 
-              if (fs.existsSync("package-lock.json")) {
-                execSync("npm ci --no-audit --no-fund", { stdio: "inherit" });
-              }
+              // Dependency install is deferred to per-project build paths (if any).
+              // Smoke-only Node verification must not fail on npm ci here.
 
               let status = "FAILED";
               let failureOutput = undefined;
