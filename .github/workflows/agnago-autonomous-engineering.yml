@@ -331,9 +331,9 @@ jobs:
                       if (testCmd || !heavyUi) buildCmd = "npm run build";
                     }
                     // Many customer apps (e.g. Next demos) ship without an npm test script.
-                    // Do not hard-block: use a non-empty smoke so Complete can record tests NOT_APPLICABLE.
+                    // Do not hard-block: non-empty smoke (avoid nested quotes inside this node -e script).
                     if (!testCmd) {
-                      testCmd = "node -e \"console.log('agnago: no package.json test script; unit tests NOT_APPLICABLE')\"";
+                      testCmd = "npm pkg get name";
                     }
                   } else if (names.has("pyproject.toml") || names.has("requirements.txt") || names.has("Pipfile")) {
                     ecosystem = "python";
@@ -395,7 +395,8 @@ jobs:
                   }
                   if (!proj.testCmd) {
                     // Build-only ecosystems: still need non-empty test output for Complete evidence.
-                    proj.testCmd = "node -e \"console.log('agnago: test command not declared; unit tests NOT_APPLICABLE')\"";
+                    // Use echo (no nested quotes) — this YAML embeds the worker in bash single quotes.
+                    proj.testCmd = "echo agnago-tests-NOT_APPLICABLE";
                   }
                   if (proj.ecosystem === "node") {
                     if (fs.existsSync(path.join(proj.absDir, "package-lock.json"))) {
