@@ -398,7 +398,9 @@ jobs:
                     // Use echo (no nested quotes) — this YAML embeds the worker in bash single quotes.
                     proj.testCmd = "echo agnago-tests-NOT_APPLICABLE";
                   }
-                  if (proj.ecosystem === "node") {
+                  if (proj.ecosystem === "node" && proj.buildCmd) {
+                    // Only install deps when a real build will run. Smoke-only paths
+                    // (npm pkg get name) must not fail the job on flaky npm install.
                     if (fs.existsSync(path.join(proj.absDir, "package-lock.json"))) {
                       execSync("npm ci --no-audit --no-fund", { cwd: proj.absDir, stdio: "inherit" });
                     } else if (fs.existsSync(path.join(proj.absDir, "package.json"))) {
