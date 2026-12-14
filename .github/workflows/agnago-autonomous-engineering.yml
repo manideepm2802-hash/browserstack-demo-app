@@ -322,19 +322,8 @@ jobs:
                   if (names.has("package.json")) {
                     ecosystem = "node";
                     const pj = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+                    if (pj.scripts && pj.scripts.build) buildCmd = "npm run build";
                     if (pj.scripts && pj.scripts.test) testCmd = "npm test";
-                    if (pj.scripts && pj.scripts.build) {
-                      const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
-                      // Without a customer test script, skip heavy framework builds (Next/Nuxt/CRA)
-                      // and verify via smoke below — build remains NOT_APPLICABLE in evidence.
-                      const heavyUi = Boolean(deps.next || deps.nuxt || deps["react-scripts"] || deps.vite);
-                      if (testCmd || !heavyUi) buildCmd = "npm run build";
-                    }
-                    // Many customer apps (e.g. Next demos) ship without an npm test script.
-                    // Do not hard-block: use a non-empty smoke so Complete can record tests NOT_APPLICABLE.
-                    if (!testCmd) {
-                      testCmd = "node -e \"console.log('agnago: no package.json test script; unit tests NOT_APPLICABLE')\"";
-                    }
                   } else if (names.has("pyproject.toml") || names.has("requirements.txt") || names.has("Pipfile")) {
                     ecosystem = "python";
                     testCmd = names.has("manage.py") ? "python manage.py test" : "pytest";
@@ -387,22 +376,14 @@ jobs:
                 const logs = [];
                 const projectResults = [];
                 for (const proj of projects) {
-                  if (!proj.testCmd && !proj.buildCmd) {
+                  if (!proj.testCmd) {
                     blocked = true;
                     projectResults.push({ root: proj.root, ecosystem: proj.ecosystem, buildCommand: proj.buildCmd, buildExitCode: null, testCommand: null, testExitCode: 1, status: "BLOCKED" });
-                    logs.push(`[${proj.root}] BLOCKED: Missing required build and test commands for ${proj.ecosystem}`);
+                    logs.push(`[${proj.root}] BLOCKED: Missing required test command for ${proj.ecosystem}`);
                     break;
                   }
-                  if (!proj.testCmd) {
-                    // Build-only ecosystems: still need non-empty test output for Complete evidence.
-                    proj.testCmd = "node -e \"console.log('agnago: test command not declared; unit tests NOT_APPLICABLE')\"";
-                  }
-                  if (proj.ecosystem === "node") {
-                    if (fs.existsSync(path.join(proj.absDir, "package-lock.json"))) {
-                      execSync("npm ci --no-audit --no-fund", { cwd: proj.absDir, stdio: "inherit" });
-                    } else if (fs.existsSync(path.join(proj.absDir, "package.json"))) {
-                      execSync("npm install --no-audit --no-fund", { cwd: proj.absDir, stdio: "inherit" });
-                    }
+                  if (proj.ecosystem === "node" && proj.absDir !== workRoot && fs.existsSync(path.join(proj.absDir, "package-lock.json"))) {
+                    execSync("npm ci --no-audit --no-fund", { cwd: proj.absDir, stdio: "inherit" });
                   } else if (proj.ecosystem === "python" && fs.existsSync(path.join(proj.absDir, "requirements.txt"))) {
                     execSync("pip install -r requirements.txt", { cwd: proj.absDir, stdio: "inherit" });
                   } else if (proj.ecosystem === "java_maven") {
