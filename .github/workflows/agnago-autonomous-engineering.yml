@@ -114,8 +114,8 @@ jobs:
           TASK_ID: ${{ inputs.task_id }}
           TENANT_ID: ${{ inputs.tenant_id }}
           CP_URL: ${{ inputs.control_plane_url }}
-          OIDC_URL: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL }}
-          OIDC_REQ_TOKEN: ${{ env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }}
+          # ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN are runner system env vars.
+          # Do NOT map them through ${{ env.* }} — that context is empty and breaks OIDC.
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           COMMIT_SHA: ${{ inputs.commit_sha }}
@@ -178,8 +178,14 @@ jobs:
             }
 
             async function getFreshOidcToken(cpUrl) {
-              const oidcResp = await fetch(`${process.env.OIDC_URL}&audience=${encodeURIComponent(cpUrl)}`, {
-                headers: { Authorization: `Bearer ${process.env.OIDC_REQ_TOKEN}` }
+              const oidcUrl = String(process.env.ACTIONS_ID_TOKEN_REQUEST_URL || "").trim();
+              const oidcReqToken = String(process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || "").trim();
+              if (!oidcUrl || !oidcReqToken) {
+                throw new Error("GitHub OIDC request URL/token missing. Ensure permissions.id-token is write.");
+              }
+              const sep = oidcUrl.includes("?") ? "&" : "?";
+              const oidcResp = await fetch(`${oidcUrl}${sep}audience=${encodeURIComponent(cpUrl)}`, {
+                headers: { Authorization: `Bearer ${oidcReqToken}` }
               });
               if (!oidcResp.ok) throw new Error(`OIDC fetch failed: ${oidcResp.status}`);
               const { value } = await oidcResp.json();
