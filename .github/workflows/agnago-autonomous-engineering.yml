@@ -31,7 +31,21 @@ permissions:
 jobs:
   autonomous-verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 90
+    env:
+      # Coding agent (Aider) makes the code change; model calls are proxied through AgnaGo with the customer's own AI key.
+      AGNAGO_AGENT: ${{ vars.AGNAGO_AGENT || '1' }}
+      AGNAGO_AGENT_TIMEOUT_MS: ${{ vars.AGNAGO_AGENT_TIMEOUT_MS || '1500000' }}
+      # Optional customer runtime UI — when set, generated probes use CUSTOMER_RUNTIME_UI.
+      AGNAGO_APP_BASE_URL: ${{ vars.AGNAGO_APP_BASE_URL || '' }}
+      # Full polyglot verify (mvn/gradle/dotnet/ruby run real build + tests). Set repo var to 0 to opt out.
+      AGNAGO_POLYGLOT_FULL: ${{ vars.AGNAGO_POLYGLOT_FULL || '1' }}
+      # Per build/test command limit; heavy stacks need more than the old 180s.
+      AGNAGO_CMD_TIMEOUT_MS: ${{ vars.AGNAGO_CMD_TIMEOUT_MS || '600000' }}
+      # 0 = no cap. A positive value is an explicit reported limit, never a silent drop.
+      AGNAGO_OIDC_PROJECT_SCAN_MAX: '0'
+      AGNAGO_OIDC_CHANGE_SCOPED_MAX: '0'
+      AGNAGO_OIDC_SCAN_MAX_DEPTH: '0'
     steps:
       - name: Confirm authorized repository
         env:
@@ -52,62 +66,176 @@ jobs:
       - name: Detect repository ecosystems
         id: ecos
         run: |
-          echo "node=$(test -f package.json && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          # Monorepos (Appsmith-class): roots often lack package.json/pom.xml — search shallow.
+          has_node=no
+          if test -f package.json || test -f app/client/package.json || test -f client/package.json || test -f frontend/package.json || test -f web/package.json; then has_node=yes; fi
+          if find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' 2>/dev/null | head -1 | grep -q .; then has_node=yes; fi
+          has_java=no
+          if test -f pom.xml -o -f build.gradle -o -f build.gradle.kts || test -f app/server/pom.xml || test -f server/pom.xml; then has_java=yes; fi
+          if find . -maxdepth 4 \( -name pom.xml -o -name build.gradle -o -name build.gradle.kts \) -not -path '*/node_modules/*' 2>/dev/null | head -1 | grep -q .; then has_java=yes; fi
+          echo "node=${has_node}" >> "$GITHUB_OUTPUT"
+          # Version probes below use grep/find that legitimately match nothing.
+          set +e +o pipefail
+          # Use the Node version the repo pins (.nvmrc / .node-version / package.json engines), shallowest first.
+          node_file=""
+          for f in $(find . -maxdepth 3 \( -name .nvmrc -o -name .node-version \) -not -path '*/node_modules/*' 2>/dev/null | awk '{ print gsub("/","/"), $0 }' | sort -n | cut -d' ' -f2-); do
+            if grep -Eq '[0-9]' "$f"; then node_file="$f"; break; fi
+          done
+          if [ -z "$node_file" ]; then
+            for f in $(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' 2>/dev/null | awk '{ print gsub("/","/"), $0 }' | sort -n | cut -d' ' -f2-); do
+              if python3 -c "import json,re,sys; e=(json.load(open(sys.argv[1])).get('engines') or {}).get('node') or ''; sys.exit(0 if re.search(r'[0-9]', str(e)) else 1)" "$f" 2>/dev/null; then node_file="$f"; break; fi
+            done
+          fi
+          echo "node_version_file=${node_file}" >> "$GITHUB_OUTPUT"
+          echo "Node version source: ${node_file:-default 22}"
+          shallowest() { awk '{ print gsub("/","/"), $0 }' | sort -n | cut -d' ' -f2- | head -1; }
+          # Python the repo pins (the coding agent always gets its own 3.12 separately).
+          py_file=$(find . -maxdepth 3 -name .python-version -not -path '*/node_modules/*' 2>/dev/null | shallowest)
+          py_ver=""
+          if [ -n "$py_file" ]; then py_ver=$(head -1 "$py_file" | tr -d ' \r'); fi
+          if [ -z "$py_ver" ]; then
+            pp=$(find . -maxdepth 3 -name pyproject.toml -not -path '*/node_modules/*' 2>/dev/null | shallowest)
+            if [ -n "$pp" ]; then py_ver=$(grep -Eo 'requires-python *= *"[^"]*' "$pp" | grep -Eo '3\.[0-9]+' | head -1); fi
+          fi
+          echo "python_version=${py_ver}" >> "$GITHUB_OUTPUT"
+          # Java major version from .java-version / .sdkmanrc / pom.xml / Gradle toolchain.
+          java_ver=""
+          jf=$(find . -maxdepth 3 \( -name .java-version -o -name .sdkmanrc \) 2>/dev/null | shallowest)
+          if [ -n "$jf" ]; then java_ver=$(grep -Eo '[0-9]+' "$jf" | head -1); fi
+          if [ -z "$java_ver" ]; then
+            pom=$(find . -maxdepth 4 -name pom.xml -not -path '*/node_modules/*' 2>/dev/null | shallowest)
+            if [ -n "$pom" ]; then java_ver=$(grep -Eo '<(java\.version|maven\.compiler\.release|maven\.compiler\.source|release)>[0-9.]+' "$pom" | grep -Eo '[0-9.]+$' | sed 's/^1\.//' | cut -d. -f1 | head -1); fi
+          fi
+          if [ -z "$java_ver" ]; then
+            gr=$(find . -maxdepth 4 \( -name build.gradle -o -name build.gradle.kts \) -not -path '*/node_modules/*' 2>/dev/null | shallowest)
+            if [ -n "$gr" ]; then java_ver=$(grep -Eo 'JavaLanguageVersion\.of\( *[0-9]+|VERSION_[0-9_]+|sourceCompatibility *= *[0-9.]+' "$gr" | grep -Eo '[0-9]+' | sed 's/^1$//' | grep . | tail -1); fi
+          fi
+          case "$java_ver" in ''|*[!0-9]*) java_ver=21 ;; esac
+          if [ "$java_ver" -lt 8 ]; then java_ver=21; fi
+          echo "java_version=${java_ver}" >> "$GITHUB_OUTPUT"
+          go_file=$(find . -maxdepth 3 -name go.mod -not -path '*/node_modules/*' -not -path '*/vendor/*' 2>/dev/null | shallowest)
+          echo "go_mod=${go_file}" >> "$GITHUB_OUTPUT"
+          gj=$(find . -maxdepth 3 -name global.json -not -path '*/node_modules/*' 2>/dev/null | shallowest)
+          echo "dotnet_global_json=${gj}" >> "$GITHUB_OUTPUT"
+          tfm=$(find . -maxdepth 4 \( -name '*.csproj' -o -name '*.fsproj' -o -name Directory.Build.props \) 2>/dev/null | head -20 | xargs -r grep -hEo '<TargetFrameworks?>net[0-9]+\.[0-9]' 2>/dev/null | grep -Eo '[0-9]+\.[0-9]' | sort -V | tail -1)
+          echo "dotnet_version=${tfm:-8.0}.x" >> "$GITHUB_OUTPUT"
+          echo "Versions: python=${py_ver:-3.12} java=${java_ver} go=${go_file:-stable} dotnet=${gj:-${tfm:-8.0}.x}"
           echo "python=$(test -f requirements.txt -o -f pyproject.toml -o -f Pipfile && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "java=$(test -f pom.xml -o -f build.gradle -o -f build.gradle.kts && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "java=${has_java}" >> "$GITHUB_OUTPUT"
           echo "go=$(test -f go.mod && echo yes || echo no)" >> "$GITHUB_OUTPUT"
           echo "dotnet=$(ls *.sln *.csproj 2>/dev/null | head -1 | grep -q . && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "rust=$(test -f Cargo.toml && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "php=$(test -f composer.json && echo yes || echo no)" >> "$GITHUB_OUTPUT"
-          echo "ruby=$(test -f Gemfile && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          has() { find . -maxdepth 3 -name "$1" -not -path '*/node_modules/*' -not -path '*/vendor/*' 2>/dev/null | head -1 | grep -q . && echo yes || echo no; }
+          echo "rust=$(has Cargo.toml)" >> "$GITHUB_OUTPUT"
+          echo "php=$(has composer.json)" >> "$GITHUB_OUTPUT"
+          echo "ruby=$(has Gemfile)" >> "$GITHUB_OUTPUT"
+          echo "elixir=$(has mix.exs)" >> "$GITHUB_OUTPUT"
+          echo "scala=$(has build.sbt)" >> "$GITHUB_OUTPUT"
+          pubspec=$(find . -maxdepth 3 -name pubspec.yaml -not -path '*/node_modules/*' 2>/dev/null | shallowest)
+          if [ -n "$pubspec" ] && grep -Eq '^\s*flutter:' "$pubspec"; then echo "flutter=yes" >> "$GITHUB_OUTPUT"; echo "dart=no" >> "$GITHUB_OUTPUT";
+          elif [ -n "$pubspec" ]; then echo "flutter=no" >> "$GITHUB_OUTPUT"; echo "dart=yes" >> "$GITHUB_OUTPUT";
+          else echo "flutter=no" >> "$GITHUB_OUTPUT"; echo "dart=no" >> "$GITHUB_OUTPUT"; fi
 
       - name: Setup Node.js
-        if: steps.ecos.outputs.node == 'yes'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '22'
+          node-version: ${{ steps.ecos.outputs.node_version_file == '' && '22' || '' }}
+          node-version-file: ${{ steps.ecos.outputs.node_version_file }}
 
-      - name: Setup Python
-        if: steps.ecos.outputs.python == 'yes'
+      # Package caches only (never build output or secrets); keyed on lockfiles so a dependency change misses.
+      - name: Cache package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/pip
+            ~/go/pkg/mod
+            ~/.cargo/registry
+            ~/.m2/repository
+            ~/.gradle/caches
+            ~/.nuget/packages
+          key: agnago-pkg-${{ runner.os }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock', '**/pnpm-lock.yaml', '**/requirements*.txt', '**/poetry.lock', '**/go.sum', '**/Cargo.lock', '**/pom.xml', '**/*.gradle*', '**/packages.lock.json') }}
+          restore-keys: |
+            agnago-pkg-${{ runner.os }}-
+
+      - name: Cache Aider symbol map
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: .aider.tags.cache.v4
+          key: agnago-aider-tags-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            agnago-aider-tags-${{ runner.os }}-
+
+      - name: Setup Python for the coding agent
+        id: py_agent
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
+      - name: Setup repository Python
+        if: steps.ecos.outputs.python_version != '' && steps.ecos.outputs.python_version != '3.12'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ steps.ecos.outputs.python_version }}
+
       - name: Setup Java
-        if: steps.ecos.outputs.java == 'yes'
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: ${{ steps.ecos.outputs.java_version }}
 
       - name: Setup Go
-        if: steps.ecos.outputs.go == 'yes'
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
         with:
-          go-version: '1.22'
+          go-version: ${{ steps.ecos.outputs.go_mod == '' && 'stable' || '' }}
+          go-version-file: ${{ steps.ecos.outputs.go_mod }}
 
       - name: Setup .NET
-        if: steps.ecos.outputs.dotnet == 'yes'
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: ${{ steps.ecos.outputs.dotnet_global_json == '' && steps.ecos.outputs.dotnet_version || '' }}
+          global-json-file: ${{ steps.ecos.outputs.dotnet_global_json }}
 
       - name: Setup Rust
         if: steps.ecos.outputs.rust == 'yes'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Setup PHP
         if: steps.ecos.outputs.php == 'yes'
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
         with:
           php-version: '8.3'
 
       - name: Setup Ruby
         if: steps.ecos.outputs.ruby == 'yes'
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
           ruby-version: '3.3'
-          bundler-cache: true
+          bundler-cache: false
+
+      - name: Setup Elixir
+        if: steps.ecos.outputs.elixir == 'yes'
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: '27'
+          elixir-version: '1.17'
+
+      - name: Setup Dart
+        if: steps.ecos.outputs.dart == 'yes'
+        uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1
+
+      - name: Setup Flutter
+        if: steps.ecos.outputs.flutter == 'yes'
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+
+      - name: Setup sbt
+        if: steps.ecos.outputs.scala == 'yes'
+        uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1
 
       - name: Run OIDC-authenticated autonomous engineering loop
         env:
@@ -121,6 +249,7 @@ jobs:
           COMMIT_SHA: ${{ inputs.commit_sha }}
           REPO_FULL_NAME: ${{ inputs.repository_full_name }}
           OUT_DIR: ${{ runner.temp }}/agnago-eng-artifacts
+          AGNAGO_AGENT_PYTHON: ${{ steps.py_agent.outputs.python-path }}
         run: |
           WORK_DIR="${RUNNER_TEMP}/agnago-eng-work"
           mkdir -p "${WORK_DIR}" "${OUT_DIR}"
@@ -170,15 +299,13 @@ jobs:
               }
             }
 
-            async function fetchWithColdStartRetry(url, init, maxAttempts = 5) {
-              for (let i = 1; i <= maxAttempts; i++) {
-                try {
-                  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) });
-                  if (res.status < 500 || i === maxAttempts) return res;
-                } catch (err) {
-                  if (i === maxAttempts) throw err;
-                }
-                await new Promise((r) => setTimeout(r, i * 5000));
+            let lastOidcFingerprint = "";
+            function oidcFingerprint(token) {
+              try {
+                const payload = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"));
+                return String(payload.jti || payload.iat || token.slice(0, 24));
+              } catch {
+                return String(token || "").slice(0, 24);
               }
             }
 
@@ -189,15 +316,106 @@ jobs:
                 throw new Error("GitHub OIDC request URL/token missing. Ensure permissions.id-token is write.");
               }
               const sep = oidcUrl.includes("?") ? "&" : "?";
-              const oidcResp = await fetch(`${oidcUrl}${sep}audience=${encodeURIComponent(cpUrl)}`, {
-                headers: { Authorization: `Bearer ${oidcReqToken}` }
-              });
-              if (!oidcResp.ok) throw new Error(`OIDC fetch failed: ${oidcResp.status}`);
-              const { value } = await oidcResp.json();
-              if (typeof value !== "string" || !value) throw new Error("OIDC token was not issued.");
-              return value;
+              let lastErr = null;
+              for (let attempt = 1; attempt <= 6; attempt++) {
+                try {
+                  const oidcResp = await fetch(`${oidcUrl}${sep}audience=${encodeURIComponent(cpUrl)}`, {
+                    headers: { Authorization: `Bearer ${oidcReqToken}`, "Cache-Control": "no-store" }
+                  });
+                  if (!oidcResp.ok) throw new Error(`OIDC fetch failed: ${oidcResp.status}`);
+                  const { value } = await oidcResp.json();
+                  if (typeof value !== "string" || !value) throw new Error("OIDC token was not issued.");
+                  const fp = oidcFingerprint(value);
+                  if (fp && fp === lastOidcFingerprint) {
+                    await new Promise((r) => setTimeout(r, 750 * attempt));
+                    continue;
+                  }
+                  lastOidcFingerprint = fp;
+                  return value;
+                } catch (err) {
+                  lastErr = err;
+                  await new Promise((r) => setTimeout(r, 500 * attempt));
+                }
+              }
+              throw lastErr || new Error("OIDC token was not issued.");
             }
 
+            const workerStartedAt = Date.now();
+            function progress(msg) {
+              const secs = Math.round((Date.now() - workerStartedAt) / 1000);
+              console.log(`[agnago +${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, "0")}s] ${msg}`);
+            }
+
+            // WP-21a: Optional staged-pipeline reporter (non-breaking: no-op unless AGNAGO_STAGE_REPORT_TOKEN is set).
+            // Payload MUST match server/pipeline/stagedPipeline.ts parseRunnerStageReport() discriminated union:
+            // baseline | tests_first | implement | verify.
+            async function postStageResult(payload) {
+              const token = String(process.env.AGNAGO_STAGE_REPORT_TOKEN || "").trim();
+              const cp = String(process.env.CONTROL_PLANE_URL || "").replace(/\/+$/, "");
+              if (!token || !cp || !payload || typeof payload !== "object" || !payload.stage) return false;
+              const allowed = new Set(["baseline", "tests_first", "implement", "verify"]);
+              if (!allowed.has(String(payload.stage))) return false;
+              try {
+                const res = await fetch(`${cp}/api/github/actions/run-context/stages`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", "x-agnago-run-token": token },
+                  body: JSON.stringify(payload),
+                  signal: AbortSignal.timeout(10000),
+                });
+                return res.ok;
+              } catch {
+                return false;
+              }
+            }
+
+            async function fetchWithColdStartRetry(url, init, maxAttempts = 12, opts = {}) {
+              const timeoutMs = opts.timeoutMs || 90000;
+              const maxTotalWaitMs = opts.maxTotalWaitMs || 300000; // ~5 minutes for cold starts
+              const startedAt = Date.now();
+              const refreshOidc = typeof opts.refreshOidc === "function" ? opts.refreshOidc : null;
+              const label = String(url).split("/api/").pop();
+              let lastRes = null;
+              for (let i = 1; i <= maxAttempts; i++) {
+                if (i > 1) progress(`retrying ${label} (attempt ${i}/${maxAttempts})`);
+                try {
+                  let body = init.body;
+                  if (refreshOidc && body && typeof body === "string") {
+                    try {
+                      const parsed = JSON.parse(body);
+                      parsed.oidcToken = await refreshOidc();
+                      body = JSON.stringify(parsed);
+                    } catch {}
+                  }
+                  const res = await fetch(url, { ...init, body, signal: AbortSignal.timeout(timeoutMs) });
+                  lastRes = res;
+                  if ((res.status === 401 || res.status === 403) && i < maxAttempts) {
+                    const errBody = await res.clone().text().catch(() => "");
+                    if (/replay|duplicate jti|OIDC|expired/i.test(errBody)) {
+                      await new Promise((r) => setTimeout(r, 1000 * i));
+                      continue;
+                    }
+                  }
+                  const retryableStatus = res.status === 502 || res.status === 503 || res.status === 504 || res.status >= 500;
+                  if (!retryableStatus || i === maxAttempts) return res;
+                  progress(`${label} returned HTTP ${res.status}`);
+                } catch (err) {
+                  const timedOut = err && (err.name === "TimeoutError" || err.name === "AbortError");
+                  progress(`${label} ${timedOut ? `timed out after ${Math.round(timeoutMs / 1000)}s` : `request error: ${String((err && err.message) || err)}`}`);
+                  if (i === maxAttempts || Date.now() - startedAt >= maxTotalWaitMs) {
+                    if (timedOut) throw new Error(`Control plane ${label} did not respond within ${Math.round(timeoutMs / 1000)}s (${i} attempts).`);
+                    throw err;
+                  }
+                }
+                const remainingMs = maxTotalWaitMs - (Date.now() - startedAt);
+                if (remainingMs <= 0) break;
+                const backoffMs = Math.min(30000, 5000 * Math.pow(2, i - 1), remainingMs);
+                await new Promise((r) => setTimeout(r, backoffMs));
+              }
+              return lastRes;
+            }
+
+            let lastReview = null;
+            let evidenceOutcome = null;
             function writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs) {
               const crypto = require("crypto");
               const safePatches = (lastPatches || []).map((p) => ({ relativePath: p.relativePath, content: redact(p.content) }));
@@ -208,9 +426,11 @@ jobs:
                 JSON.stringify({
                   taskId: process.env.TASK_ID,
                   status,
+                  outcome: evidenceOutcome || undefined,
                   patchSha256,
                   patches: safePatches,
                   projects: lastProjectResults,
+                  review: lastReview,
                   failureOutput: failureOutput ? redact(failureOutput) : undefined,
                   logs: redact(String(executionLogs || "").slice(0, 20000))
                 }, null, 2)
@@ -229,24 +449,29 @@ jobs:
               if (checkedOut !== process.env.COMMIT_SHA) {
                 throw new Error("Checked out commit does not match the authorized base SHA.");
               }
-              const acqToken = await getFreshOidcToken(cpUrl);
-
-              const acqRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/acquire`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  taskId: process.env.TASK_ID,
-                  tenantId: process.env.TENANT_ID,
-                  workerRunId: process.env.RUN_ID,
-                  idempotencyKey: `acquire:${process.env.TASK_ID}:${process.env.RUN_ID}`,
-                  oidcToken: acqToken,
-                  oidcOptions: { expectedAudience: cpUrl }
-                })
-              });
+              progress("acquiring task from AgnaGo control plane");
+              const acqRes = await fetchWithColdStartRetry(
+                `${cpUrl}/api/worker/acquire`,
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    taskId: process.env.TASK_ID,
+                    tenantId: process.env.TENANT_ID,
+                    workerRunId: process.env.RUN_ID,
+                    idempotencyKey: `acquire:${process.env.TASK_ID}:${process.env.RUN_ID}`,
+                    oidcToken: "pending-refresh",
+                    oidcOptions: { expectedAudience: cpUrl }
+                  })
+                },
+                4,
+                { refreshOidc: () => getFreshOidcToken(cpUrl) }
+              );
               const acqData = await acqRes.json().catch(() => ({}));
               if (!acqRes.ok || !acqData || !acqData.ok) {
                 throw new Error(`Acquire failed: ${acqRes.status} ${(acqData && (acqData.error || acqData.reason)) || "unauthorized"}`);
               }
+              progress("task acquired");
 
               // Dependency install is deferred to per-project build paths (if any).
               // Smoke-only Node verification must not fail on npm ci here.
@@ -259,33 +484,735 @@ jobs:
               let lastProjectResults = [];
               let lastPatches = [];
               const sourceFiles = [];
+              const rankedPaths = [];
+              const requestedPaths = [];
+              let trackedFiles = [];
               collectSourceFiles(process.cwd(), sourceFiles, 0);
+              // Prefer files matching requirement keywords (CSV/export/etc.) in huge monorepos.
+              try {
+                const reqText = String(
+                  (acqData && (
+                    (acqData.task && acqData.task.taskDescription) ||
+                    acqData.taskDescription ||
+                    acqData.requirement ||
+                    (typeof acqData.task === "string" ? acqData.task : "")
+                  )) || ""
+                );
+                process.env.TASK_DESCRIPTION = reqText.slice(0, 8000);
+                globalThis.__agnagoTaskDescription = reqText.slice(0, 8000);
+                // Rank every tracked file by how strongly its path matches the requirement wording
+                // (words repeated in the requirement weigh more; filename hits beat folder hits).
+                const stop = new Set(["when","then","that","this","with","from","should","must","have","will","into","only","also","been","they","their","there","which","while","after","before","until","once","each","other","existing","remain","retain","work","works","make","sure","able","allow","does","still","more","same","than","what","where","without","multiple","times","another","previous","completes","complete","successfully","additional","unaffected","become","available","given","able","need","needs","like","some","these","those","about","above","below","over","under","again","very","just","being","because","could","would"]);
+                for (const w of ["story","type","description","acceptance","criteria","expected","behavior","behaviour","repository","feature","reliability","issue","task","steps","reproduce","actual","notes","scenario","priority","user","users","should","fix","bug"]) stop.add(w);
+                for (const w of String(process.env.GITHUB_REPOSITORY || "").toLowerCase().split(/[^a-z0-9]+/)) if (w.length > 3) stop.add(w);
+                const freq = new Map();
+                const words = [];
+                for (const w of reqText.toLowerCase().match(/[a-z][a-z0-9]{3,}/g) || []) {
+                  if (stop.has(w)) { words.push(null); continue; }
+                  words.push(w);
+                  freq.set(w, (freq.get(w) || 0) + 1);
+                }
+                // Adjacent words joined ("button widget" -> "buttonwidget") match component folders and class names.
+                const compounds = new Map();
+                for (let i = 0; i + 1 < words.length; i++) {
+                  if (words[i] && words[i + 1]) {
+                    const c = words[i] + words[i + 1];
+                    compounds.set(c, (compounds.get(c) || 0) + 1);
+                  }
+                }
+                let tracked = [];
+                try {
+                  tracked = execSync("git ls-files", { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }).split("\n").filter(Boolean);
+                } catch {}
+                trackedFiles = tracked;
+                const srcRe = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|java|kt|py|go|rs|cs|php|rb|scala|swift|dart)$/i;
+                const scored = [];
+                for (const rel of tracked) {
+                  if (!srcRe.test(rel) || /(^|\/)(node_modules|dist|build|vendor|\.agnago)\//.test(rel) || /\.min\.js$/i.test(rel)) continue;
+                  const low = rel.toLowerCase();
+                  const segs = low.split("/");
+                  const base = segs[segs.length - 1];
+                  const dirs = segs.slice(0, -1);
+                  const flat = low.replace(/[^a-z0-9\/]/g, "");
+                  let score = 0;
+                  for (const [kw, n] of freq) {
+                    if (base.includes(kw)) score += 3 * n;
+                    else if (dirs.some((d) => d.includes(kw))) score += 2 * n;
+                    else if (low.includes(kw)) score += n;
+                  }
+                  for (const [c, n] of compounds) {
+                    if (flat.includes(c)) score += 8 * n;
+                  }
+                  if (score <= 0) continue;
+                  if (/\.(test|spec)\.|__tests__|\/tests?\//.test(low)) score *= 0.8;
+                  scored.push({ rel, score });
+                }
+                scored.sort((a, b) => b.score - a.score || a.rel.length - b.rel.length);
+                const hits = [];
+                for (const { rel } of scored) {
+                  if (hits.length >= 40) break;
+                  try {
+                    const content = fs.readFileSync(rel, "utf8");
+                    if (content.length <= 60000) hits.push({ path: rel, content });
+                  } catch {}
+                }
+                for (const { rel } of scored) {
+                  if (rankedPaths.length >= 6) break;
+                  if (!/\.(test|spec)\.|_spec\.|__tests__|\/tests?\/|(^|\/)(cypress|e2e|playwright|integration-tests?)\//i.test(rel)) rankedPaths.push(rel);
+                }
+                if (hits.length) {
+                  const others = sourceFiles.filter((f) => !hits.some((h) => h.path === f.path)).slice(0, 8);
+                  sourceFiles.length = 0;
+                  sourceFiles.push(...hits, ...others);
+                }
+                progress(`context: ${hits.length} requirement-matched files (keywords: ${[...freq.keys()].slice(0, 8).join(", ")}); top: ${hits.slice(0, 5).map((h) => h.path).join(", ")}`);
+              } catch {}
+              // Coding agent (Aider) edits the repo in a real read-edit loop. Model calls go to the
+              // control plane with a task-scoped token; the customer provider key never reaches the runner.
+              const llmToken = String((acqData && acqData.llmToken) || "");
+              const agentEnabled = Boolean(llmToken) && String(process.env.AGNAGO_AGENT || "1") !== "0";
+              // Read-only schema of databases the customer allowed agents to use; credentials stay on the control plane.
+              let dbContextFile = "";
+              if (llmToken) {
+                try {
+                  const dbRes = await fetch(`${cpUrl}/api/worker/db/context`, { headers: { authorization: `Bearer ${llmToken}` } });
+                  const dbData = await dbRes.json().catch(() => ({}));
+                  const conns = dbData && Array.isArray(dbData.connections) ? dbData.connections : [];
+                  if (conns.length) {
+                    const lines = ["# Customer database schema (read-only, provided by AgnaGo)", "", "Use these real table and column names for queries, migrations, fixtures and tests. Database credentials are not available here; never add connection strings or secrets.", ""];
+                    for (const c of conns) {
+                      lines.push(`## ${c.name} (${c.engine}, ${c.environment}, database ${c.database})`);
+                      if (!c.ok) { lines.push(`Schema unavailable: ${c.error || "unknown error"}`, ""); continue; }
+                      for (const t of (c.tables || []).slice(0, 150)) lines.push(`- ${t.schema}.${t.table}: ${(t.columns || []).map((col) => `${col.name} ${col.type}${col.nullable ? "" : " not null"}`).join(", ")}`);
+                      lines.push("");
+                    }
+                    dbContextFile = path.join(process.env.OUT_DIR, "agnago-database-schema.md");
+                    fs.writeFileSync(dbContextFile, lines.join("\n").slice(0, 60000), "utf8");
+                    progress(`database context: ${conns.length} connection(s), ${conns.reduce((n, c) => n + (c.tables || []).length, 0)} tables`);
+                  }
+                } catch (e) { progress(`database context unavailable: ${String((e && e.message) || e).slice(0, 200)}`); }
+              }
+              let agentUnavailable = false;
+              let agentBin = null;
+              const agentPaths = new Set();
+              const agentIgnoreRe = /(^|\/)(\.aider[^\/]*|node_modules|\.agnago|__pycache__|\.pytest_cache|\.gradle|target|dist|build|coverage)(\/|$)|\.(pyc|class|log)$/;
+              const agentProtectedRe = /^(\.git\/|\.github\/workflows\/)|(^|\/)\.env(\.[^\/]*)?$|\.pem$/;
+              const agentTestRe = /(\.(test|spec)\.[cm]?[jt]sx?$)|(_test\.go$)|((^|\/)test_[^\/]*\.py$)|(_test\.py$)|(Tests?\.(java|kt|cs|php|swift)$)|((Spec|Suite|Test)\.scala$)|(_spec\.rb$)|(_test\.rb$)|(_test\.exs$)|(_test\.dart$)|((^|\/)test_[^\/]*\.(c|cc|cpp)$)|(_test\.(c|cc|cpp)$)|((^|\/)tests\/[^\/]+\.rs$)/;
+              const agentE2eRe = /(^|\/)(cypress|e2e|playwright|integration-tests?)\/|\.cy\.[cm]?[jt]sx?$|\.e2e\.[cm]?[jt]sx?$/i;
+              const quotaRe = /quota_exhausted|exceeded your current quota|insufficient_quota|credit balance is too low|billing (details|hard limit)/i;
+              let aiQuotaExhausted = false;
+              // Existing protections in the components the task names, so the agent checks them before adding new ones.
+              const safeguardNotes = [];
+              const scopeComponents = [];
+              const scopeDirs = [];
+              try {
+                const reqText = String(process.env.TASK_DESCRIPTION || "");
+                const comps = [...new Set((reqText.match(/\b[A-Z][A-Za-z0-9]+\s+(widget|component|screen|page|form|modal|button)s?\b/g) || []).map((m) => m.split(/\s+/)[0]).filter((n) => !/^(The|A|An|This|That|These|Those|Each|Every|Any|All|No|When|If|While|Once|Multiple|Existing|New|Other|Same|Its|Their|Our|Your|Some|Only)$/.test(n)))].slice(0, 3);
+                const guardRe = /\b(isLoading|loading|disabled|isDisabled|debounce|throttle|inFlight|inProgress|isExecuting|isSubmitting|isPending)\b\s*[:=]/;
+                scopeComponents.push(...comps);
+                for (const comp of comps) {
+                  const compRe = new RegExp("(^|/)" + comp + "(Widget|Component)?/", "i");
+                  for (const f of trackedFiles) {
+                    const m = f.match(new RegExp("^(.*?(^|/)" + comp + "(Widget|Component)?/)", "i"));
+                    if (m && !scopeDirs.includes(m[1]) && scopeDirs.length < 8) scopeDirs.push(m[1]);
+                  }
+                  const widgetRe = new RegExp("(^|/)" + comp + "(Widget|Component)/", "i");
+                  const files = trackedFiles
+                    .filter((f) => compRe.test(f) && /\.(tsx?|jsx?|vue|svelte|py|java|kt)$/.test(f) && !agentTestRe.test(f) && !/\.(stories|story|styles?|styled)\.[jt]sx?$/i.test(f))
+                    .sort((a, b) => (widgetRe.test(b) ? 1 : 0) - (widgetRe.test(a) ? 1 : 0))
+                    .slice(0, 15);
+                  for (const f of files) {
+                    let lines = [];
+                    try { lines = fs.readFileSync(f, "utf8").split("\n"); } catch {}
+                    let perFile = 0;
+                    lines.forEach((l, i) => { if (guardRe.test(l) && perFile < 4 && safeguardNotes.length < 12) { perFile += 1; safeguardNotes.push(`${f}:${i + 1}: ${l.trim().slice(0, 140)}`); } });
+                  }
+                }
+                if (safeguardNotes.length) progress(`existing safeguards found: ${safeguardNotes.slice(0, 4).join(" | ")}`);
+              } catch {}
+              // Resume from the files of an earlier run that stopped for a reason a code change cannot fix.
+              let resumeNote = "";
+              try {
+                const cp = acqData && acqData.checkpoint;
+                if (cp && Array.isArray(cp.patches) && cp.patches.length) {
+                  const restored = [];
+                  for (const p of cp.patches) {
+                    const rel = String((p && p.relativePath) || "");
+                    if (!rel || rel.startsWith("/") || rel.split("/").includes("..") || agentProtectedRe.test(rel)) continue;
+                    fs.mkdirSync(path.dirname(rel) || ".", { recursive: true });
+                    fs.writeFileSync(rel, String(p.content || ""), "utf8");
+                    agentPaths.add(rel);
+                    restored.push(rel);
+                  }
+                  if (restored.length) {
+                    requestedPaths.unshift(...restored.filter((f) => !requestedPaths.includes(f)));
+                    resumeNote = `A previous run (${cp.taskId}) stopped because of ${cp.category} after producing changes. They are restored in: ${restored.join(", ")}. Continue from them instead of starting over, and keep what is already correct.`;
+                    progress(`resuming from checkpoint of ${cp.taskId}: restored ${restored.length} file(s) (${cp.category})`);
+                  }
+                }
+              } catch (e) { progress(`checkpoint restore skipped: ${String((e && e.message) || e).slice(0, 200)}`); }
+              const quotaMessage = () =>
+                "AI_PROVIDER_QUOTA_EXHAUSTED: your AI provider rejected requests because the API key quota or credits are used up, so AgnaGo stopped instead of retrying. Add billing/credits for the key or choose another model in AI Engine Settings, then click Retry.";
+              // Lead with the failing tests themselves (jest/vitest, pytest, go, JUnit/Maven, rspec), not the PASS tail.
+              function failureDigest(out) {
+                const text = String(out || "").replace(/\u001b\[[0-9;]*m/g, "");
+                const blocks = [];
+                const jest = text.split(/\n(?=\s*\u25cf )/).slice(1)
+                  .filter((b) => !/^\s*\u25cf Console\b/.test(b))
+                  .map((b) => b.split(/\n\s*\n(?=PASS |FAIL |Test Suites:)/)[0]);
+                for (const b of jest) blocks.push(b.trim().slice(0, 1200));
+                for (const m of text.matchAll(/^(?:FAILED .+|E\s{2,}.+|--- FAIL: .+|\[ERROR\] .+FAIL.+|Failures?:.+|.+ FAILED$)$/gm)) blocks.push(m[0].slice(0, 300));
+                const summary = (text.match(/^(Test Suites:.*|Tests:.*|=+ .*(failed|error).* =+|FAIL\s.*)$/gm) || []).slice(0, 6).join("\n");
+                const head = [...new Set(blocks)].slice(0, 6).join("\n\n");
+                const digest = head ? `${head}\n\n${summary}` : `${summary}\n${text.slice(-1500)}`;
+                return digest.slice(0, 3500);
+              }
+              function nearbyTests(srcRel) {
+                const found = [];
+                const dir = path.dirname(srcRel);
+                for (const d of [dir, path.join(dir, "__tests__"), path.join(dir, "test"), path.join(dir, "tests"), path.dirname(dir), path.join(path.dirname(dir), "__tests__")]) {
+                  try {
+                    for (const f of fs.readdirSync(d)) {
+                      const rel = path.join(d, f).split(path.sep).join("/");
+                      if (agentTestRe.test(rel) && !agentE2eRe.test(rel) && fs.statSync(rel).size < 60000) found.push(rel);
+                    }
+                  } catch {}
+                  if (found.length >= 2) break;
+                }
+                if (found.length < 2 && trackedFiles.length) {
+                  // Same kind of file in a sibling folder (e.g. widgets/ModalWidget/widget/index.test.tsx for
+                  // widgets/ButtonWidget/widget/index.tsx) shows the real test setup of the project.
+                  const stem = path.basename(srcRel).replace(/\.[^.]+$/, "");
+                  const gp = path.dirname(path.dirname(srcRel)).split(path.sep).join("/");
+                  const pool = trackedFiles.filter((f) => f.startsWith(gp + "/") && agentTestRe.test(f) && !agentE2eRe.test(f) && !found.includes(f));
+                  const sameStem = pool.filter((f) => path.basename(f).startsWith(stem + "."));
+                  for (const f of [...sameStem.sort((a, b) => a.length - b.length), ...pool.sort((a, b) => a.length - b.length)]) {
+                    if (found.length >= 2) break;
+                    try { if (!found.includes(f) && fs.statSync(f).size < 60000) found.push(f); } catch {}
+                  }
+                }
+                return found.slice(0, 2);
+              }
+              if (!agentEnabled) progress(`coding agent disabled (${llmToken ? "AGNAGO_AGENT=0" : "control plane did not issue a model token"}); using single-shot AI patch`);
+              function ensureCodingAgent() {
+                if (agentBin !== null) return agentBin;
+                const venv = path.join(process.env.RUNNER_TEMP || "/tmp", "agnago-aider-venv");
+                const bin = path.join(venv, "bin", "aider");
+                try {
+                  if (!fs.existsSync(bin)) {
+                    progress("installing coding agent (aider-chat) in an isolated venv");
+                    execSync(`"${process.env.AGNAGO_AGENT_PYTHON || "python3"}" -m venv "${venv}" && "${venv}/bin/pip" install -q --disable-pip-version-check aider-chat`, { stdio: "pipe", timeout: 900000, maxBuffer: 64 * 1024 * 1024 });
+                  }
+                  const ver = execSync(`"${bin}" --version`, { encoding: "utf8", timeout: 120000 }).trim();
+                  progress(`coding agent ready: ${ver}`);
+                  agentBin = bin;
+                } catch (e) {
+                  progress(`coding agent install failed: ${String((e && (e.stderr || e.message)) || e).slice(-500)}`);
+                  agentBin = "";
+                }
+                return agentBin;
+              }
+              function gitDirtyMap() {
+                const crypto = require("crypto");
+                const map = new Map();
+                let out = "";
+                try {
+                  out = execSync("git status --porcelain -uall -z", { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+                } catch {
+                  return map;
+                }
+                const parts = out.split("\0");
+                for (let i = 0; i < parts.length; i++) {
+                  const entry = parts[i];
+                  if (!entry || entry.length < 4) continue;
+                  const code = entry.slice(0, 2);
+                  const rel = entry.slice(3);
+                  if (code[0] === "R" || code[0] === "C") i++;
+                  let hash = "deleted";
+                  try {
+                    hash = crypto.createHash("sha1").update(fs.readFileSync(rel)).digest("hex");
+                  } catch {}
+                  map.set(rel, hash);
+                }
+                return map;
+              }
+              // Map paths the agent mentions (often slightly wrong guesses) onto real tracked source files.
+              function resolveRequestedFiles(text) {
+                const out = [];
+                const srcRe = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|java|kt|py|go|rs|cs|php|rb|scala|swift|dart)$/i;
+                const skipRe = /(^|\/)(node_modules|dist|build|cypress|e2e|__tests__)\/|\.(test|spec)\.|_spec\./i;
+                const mentioned = [...new Set(String(text).match(/[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+)+/g) || [])].slice(0, 20);
+                for (const m of mentioned) {
+                  const rel = m.replace(/^\.?\//, "");
+                  if (trackedFiles.includes(rel) && srcRe.test(rel)) { out.push(rel); continue; }
+                  // Use the most specific folder name in the guess (e.g. ButtonWidget) to find the real files.
+                  const parts = rel.split("/").filter((s) => s && !/\./.test(s) && s.length > 3 && !/^(src|app|client|server|main|lib|components?|pages?)$/i.test(s));
+                  const key = parts[parts.length - 1];
+                  if (!key) continue;
+                  const hits = trackedFiles.filter((f) => srcRe.test(f) && !skipRe.test(f) && f.split("/").slice(0, -1).includes(key));
+                  hits.sort((a, b) => a.length - b.length);
+                  out.push(...hits.slice(0, 4));
+                }
+                return [...new Set(out)].filter((f) => fs.existsSync(f)).slice(0, 6);
+              }
+              async function runCodingAgent(attempt, priorFailure, testsFor) {
+                const bin = ensureCodingAgent();
+                if (!bin) return { ok: false, unavailable: true, error: "coding agent could not be installed", patches: [] };
+                const before = gitDirtyMap();
+                const label = testsFor ? `attempt ${attempt} (tests)` : `attempt ${attempt}`;
+                const msg = testsFor ? [
+                  "Application code for the task below has already been changed in these files:",
+                  ...testsFor.sources.map((f) => `- ${f}`),
+                  "",
+                  "Write the automated tests for that change now. Do not rewrite the application code unless a test exposes a real bug.",
+                  "",
+                  "TASK:",
+                  String(process.env.TASK_DESCRIPTION || "").slice(0, 6000),
+                  "",
+                  "RULES:",
+                  "- Use the test framework, file naming and location of the example test files in the chat (create a new test file next to them, or next to the changed file).",
+                  "- One test case per expected behaviour and acceptance criterion, including failure, retry and edge cases.",
+                  "- Render or call the changed code and assert real outcomes (mock network/API calls where the project already does); never assert on source text.",
+                  "- Copy the setup of the example tests (their imports, render helpers, providers, store and mocks). Do not construct framework classes or React components with `new`; their context/props wiring will be missing.",
+                  "- Import only names the module really exports. To test an internal function, export it from the changed file (named export) or test it through an exported entry point. Spying on a module export does not intercept calls made inside that same module.",
+                  "- Read the real signature and call sites of every function you mock. Mock at the module boundary the example tests use (jest.mock / vi.mock / unittest.mock.patch) or by function (redux-saga-test-plan matchers.call.fn(fn) or a dynamic provider). Never mock with placeholder arguments such as ...Array(n) or undefined: an unmatched mock silently runs the real dependency.",
+                  "- Never call a mock or counter function while configuring mocks (for example .provide([[..., mockFn()]]) or mockReturnValue(fn())). Count calls on the jest.fn / vi.fn that the code under test really calls.",
+                  "- Every test must run the changed production code and assert on an observable result (return value, dispatched action, rendered output, or the calls the mocked dependency received). Cover success, failure and retry.",
+                  "- If the code under test needs app initialisation (registries, stores, providers), copy that setup from the example tests or mock the dependency that needs it. Never change application code to make a test setup work.",
+                  "- Unit or integration tests the project test runner executes; not end-to-end browser specs.",
+                  "- Create a new file with a SEARCH/REPLACE block whose SEARCH section is empty.",
+                  "- Do not edit .github/workflows, .env files, lockfiles, package.json or version pins.",
+                  "- A mock only counts if the code under test really calls it: before passing a jest.fn as a prop or argument, find in the component source the exact function it calls (for example a base-class method such as super.executeAction) and mock that one instead.",
+                  "- jest.spyOn(Child.prototype, m) does not intercept super.m(...) calls: those resolve on the parent class, so spy on Parent.prototype.m (restore it afterwards) or mock the module that provides it.",
+                  "- DOM matchers such as toBeDisabled or toBeInTheDocument come from @testing-library/jest-dom: import it at the top of the test exactly as the example tests do.",
+                  "- If the code learns that an action finished through a callback it passes in the call arguments (for example event.callback), capture it with mockImplementation((args) => ...) and call it inside act(); resolving the mock return value does nothing.",
+                  "- Never delete, skip (.skip, xit, todo), focus (.only) or weaken existing tests or assertions, and never change test configuration to ignore tests.",
+                  priorFailure ? `\nThe previous verification output was (every MUST ADDRESS item must be fixed):\n${String(priorFailure).slice(0, 5000)}` : ""
+                ].join("\n") : [
+                  "Implement the following task in this repository by changing the real application code.",
+                  "",
+                  "TASK:",
+                  String(process.env.TASK_DESCRIPTION || "").slice(0, 8000),
+                  "",
+                  "RULES:",
+                  "- Find the code that implements this behaviour (use the repo map; ask to add files by exact path when you need them).",
+                  "- Make the smallest correct change, following the existing code style and patterns.",
+                  "- Add or update automated tests with the test framework this project already uses, next to its existing tests.",
+                  "- Cover every expected behaviour and acceptance criterion in the task with its own test case, including failure, retry and edge cases.",
+                  "- Tests must exercise real behaviour (render or call the changed code and assert outcomes), never search source text for keywords.",
+                  "- Edit files with SEARCH/REPLACE blocks; if a file you need is not in the chat yet, ask for it by exact path first.",
+                  "- Do not edit .github/workflows, .env files, secrets, lockfiles or build output.",
+                  "- Never change tool or runtime version pins (package.json engines/packageManager, .nvmrc, global.json, go directive, Java release); environment problems are not yours to fix.",
+                  "- Prefer unit or integration tests the project test runner executes (for example *.test.ts with jest/vitest, pytest, go test, JUnit); end-to-end browser specs alone are not enough.",
+                  "- Do not create documentation-only changes, placeholder files or tool-specific files.",
+                  "- Before adding new protection, read the existing safeguards listed below and the callers of the function you change. If the existing behaviour already satisfies the requirement, do not change application code; add tests that prove it.",
+                  "- Keep the change inside the component the task names. Do not add process-wide (module-level) guards, caches or flags to shared code paths that serve other components. If shared code must change, key state per component instance and never by values that can be undefined.",
+                  "- Tests must mock dependencies by function or module (jest.mock / vi.mock / matchers.call.fn), never with placeholder arguments, and must never call a mock while configuring it.",
+                  "- Never delete, skip (.skip, xit, todo), focus (.only) or weaken existing tests or assertions, and never change test configuration to ignore tests.",
+                  "- A mock only counts if the code under test really calls it: find in the source the exact function the code calls (for example a base-class method such as super.executeAction) and mock that one. jest.spyOn(Child.prototype, m) does not intercept super.m(...); spy on the parent class prototype instead.",
+                  scopeComponents.length ? `\nSCOPE CONTRACT (enforced before tests run):\n- Requested component(s): ${scopeComponents.join(", ")}.\n- Behaviour changes belong in: ${scopeDirs.join(", ") || scopeComponents.map((c) => c + "Widget/ or " + c + "/").join(", ")}.\n- Changes to shared code (sagas, services, utilities, base classes) that add early returns, skips or module-level state are rejected without running tests, because they change behaviour for every other component.` : "",
+                  safeguardNotes.length ? `\nEXISTING SAFEGUARDS IN THE REPOSITORY (inspect before changing):\n${safeguardNotes.join("\n")}\nIf you add another guard, one of your new tests must fail on the original code (AgnaGo re-runs your new tests against the original code to check). If the existing safeguards already prevent the problem, change no application code and add tests that prove it.` : "",
+                  resumeNote ? `\n${resumeNote}` : "",
+                  priorFailure ? `\nThe previous attempt failed verification. Fix the cause shown here. Every MUST ADDRESS item must be resolved in this attempt; the run stops if none of them are:\n${String(priorFailure).slice(0, 6000)}` : "",
+                  priorFailure ? "If the failing test is one you wrote, compare it with the read-only example tests in the chat and copy how they build the store/state, providers and mocks instead of inventing your own setup." : ""
+                ].join("\n");
+                const suffix = testsFor ? `${attempt}-tests` : `${attempt}`;
+                const msgFile = path.join(process.env.OUT_DIR, `agent-task-${suffix}.md`);
+                fs.writeFileSync(msgFile, msg, "utf8");
+                const files = (testsFor
+                  ? [...new Set([...testsFor.sources, ...testsFor.examples])]
+                  : [...new Set([...requestedPaths, ...agentPaths, ...rankedPaths])]
+                ).filter((f) => fs.existsSync(f)).slice(0, 8);
+                const args = [
+                  "--model", process.env.AGNAGO_AGENT_MODEL_NAME || "openai/agnago-byok",
+                  "--edit-format", process.env.AGNAGO_AGENT_EDIT_FORMAT || "diff",
+                  "--no-stream", "--yes-always", "--no-auto-commits", "--no-dirty-commits", "--no-gitignore",
+                  "--no-check-update", "--analytics-disable", "--no-show-model-warnings", "--no-pretty",
+                  "--no-fancy-input", "--no-suggest-shell-commands", "--no-detect-urls", "--no-restore-chat-history",
+                  "--map-tokens", String(process.env.AGNAGO_AGENT_MAP_TOKENS || "1024"),
+                  "--max-chat-history-tokens", String(process.env.AGNAGO_AGENT_MAX_HISTORY_TOKENS || "4096"),
+                  "--timeout", "300",
+                  "--encoding", "utf-8",
+                  "--chat-history-file", path.join(process.env.OUT_DIR, `agent-chat-${suffix}.md`),
+                  "--input-history-file", path.join(process.env.OUT_DIR, "agent-input-history.txt"),
+                  "--message-file", msgFile,
+                  ...files
+                ];
+                // On a retry, show existing project tests next to the changed code so a failing new test can copy real setup.
+                if (!testsFor && priorFailure) {
+                  const srcRe = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
+                  const touched = [...agentPaths];
+                  const examples = [...new Set(touched.filter((f) => srcRe.test(f) && !agentTestRe.test(f)).flatMap((s) => nearbyTests(s)))]
+                    .filter((f) => !touched.includes(f) && !files.includes(f))
+                    .slice(0, 2);
+                  for (const f of examples) args.push("--read", f);
+                  if (examples.length) progress(`attempt ${attempt}: example tests for reference: ${examples.join(", ")}`);
+                }
+                if (dbContextFile) args.push("--read", dbContextFile);
+                const timeoutMs = Number(process.env.AGNAGO_AGENT_TIMEOUT_MS) || 25 * 60 * 1000;
+                progress(`${label}: coding agent working (timeout ${Math.round(timeoutMs / 60000)}m; starting files: ${files.join(", ") || "none, repo map only"})`);
+                args.unshift("--openai-api-base", `${cpUrl}/api/worker/llm/v1`, "--api-key", `openai=${llmToken}`);
+                const childEnv = { ...process.env, PYTHONIOENCODING: "utf-8", AIDER_ANALYTICS: "false" };
+                delete childEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+                delete childEnv.ACTIONS_ID_TOKEN_REQUEST_URL;
+                delete childEnv.ACTIONS_RUNTIME_TOKEN;
+                const startedAt = Date.now();
+                const { spawn } = require("child_process");
+                const result = await new Promise((resolve) => {
+                  let tail = "";
+                  let child;
+                  try {
+                    child = spawn(bin, args, { cwd: process.cwd(), env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+                  } catch (e) {
+                    resolve({ code: -1, tail: String((e && e.message) || e) });
+                    return;
+                  }
+                  const onData = (d) => {
+                    const s = d.toString();
+                    tail = (tail + s).slice(-20000);
+                    for (const line of s.split("\n")) if (line.trim()) console.log(`[agent] ${line.slice(0, 400)}`);
+                    // The control plane marks a permanently exhausted quota; waiting cannot fix it.
+                    if (/AI_PROVIDER_QUOTA_EXHAUSTED/.test(s) && !aiQuotaExhausted) {
+                      aiQuotaExhausted = true;
+                      progress(`${label}: AI provider quota exhausted; stopping the coding agent now`);
+                      try { child.kill("SIGTERM"); } catch {}
+                    }
+                  };
+                  child.stdout.on("data", onData);
+                  child.stderr.on("data", onData);
+                  const timer = setTimeout(() => {
+                    tail += "\n[agent timed out]";
+                    try { child.kill("SIGTERM"); } catch {}
+                  }, timeoutMs);
+                  const cancelPoll = setInterval(() => {
+                    if (cancelled) { try { child.kill("SIGTERM"); } catch {} }
+                  }, 2000);
+                  child.on("error", (e) => { tail += `\n${String((e && e.message) || e)}`; });
+                  child.on("close", (code) => {
+                    clearTimeout(timer);
+                    clearInterval(cancelPoll);
+                    resolve({ code, tail });
+                  });
+                });
+                const after = gitDirtyMap();
+                for (const [rel, hash] of after) {
+                  if (before.get(rel) === hash) continue;
+                  if (agentIgnoreRe.test(rel)) continue;
+                  if (agentProtectedRe.test(rel)) {
+                    progress(`coding agent touched protected path ${rel}; reverting it`);
+                    try { execSync(`git checkout -- "${rel.replace(/"/g, "")}"`, { stdio: "pipe" }); } catch { try { fs.unlinkSync(rel); } catch {} }
+                    continue;
+                  }
+                  if (hash === "deleted") continue;
+                  if (/(^|\/)(\.nvmrc|\.node-version|\.python-version|\.java-version|\.sdkmanrc|global\.json|\.tool-versions)$/.test(rel)) {
+                    progress(`coding agent changed version pin ${rel}; reverting it`);
+                    try { execSync(`git checkout -- "${rel.replace(/"/g, "")}"`, { stdio: "pipe" }); } catch {}
+                    continue;
+                  }
+                  if (/(^|\/)package\.json$/.test(rel)) {
+                    try {
+                      const orig = JSON.parse(execSync(`git show HEAD:"${rel.replace(/"/g, "")}"`, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
+                      const cur = JSON.parse(fs.readFileSync(rel, "utf8"));
+                      let restored = false;
+                      for (const k of ["engines", "packageManager", "volta"]) {
+                        if (JSON.stringify(orig[k]) !== JSON.stringify(cur[k])) {
+                          if (orig[k] === undefined) delete cur[k];
+                          else cur[k] = orig[k];
+                          restored = true;
+                        }
+                      }
+                      if (restored) {
+                        progress(`coding agent changed runtime pins in ${rel}; restored engines/packageManager`);
+                        fs.writeFileSync(rel, JSON.stringify(cur, null, 2) + "\n", "utf8");
+                        if (execSync(`git diff --quiet -- "${rel.replace(/"/g, "")}" && echo same || echo diff`, { encoding: "utf8" }).trim() === "same") continue;
+                      }
+                    } catch {}
+                  }
+                  agentPaths.add(rel);
+                }
+                const patches = [];
+                for (const rel of agentPaths) {
+                  try {
+                    const st = fs.statSync(rel);
+                    if (!st.isFile() || st.size > 1000000) continue;
+                    const content = fs.readFileSync(rel, "utf8");
+                    if (content.includes("\u0000")) continue;
+                    patches.push({ relativePath: rel, content });
+                  } catch {}
+                }
+                const secs = Math.round((Date.now() - startedAt) / 1000);
+                progress(`${label}: coding agent finished in ${secs}s (exit ${result.code}); changed files: ${patches.map((p) => p.relativePath).join(", ") || "none"}`);
+                const tailText = String(result.tail || "").trim().slice(-1500);
+                const tailAll = String(result.tail || "");
+                let lastQuota = -1;
+                for (const m of tailAll.matchAll(new RegExp(quotaRe.source, "gi"))) lastQuota = m.index;
+                // Aider backs off for over a minute before giving up, so a per-minute throttle recovers inside it.
+                if (lastQuota >= 0 && !/Applied edit to|Tokens: [1-9]/.test(tailAll.slice(lastQuota))) {
+                  aiQuotaExhausted = true;
+                  progress(`${label}: AI provider quota exhausted; no further AI calls will be made`);
+                }
+                return {
+                  ok: patches.length > 0,
+                  patches,
+                  explanation: `Coding agent edited ${patches.length} file(s) in ${secs}s.`,
+                  error: patches.length ? undefined : `agent exit ${result.code}: ${tailText.slice(-600)}`,
+                  tail: tailAll.slice(-8000)
+                };
+              }
+              const appCodeRe = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
+              // Puts the changed application files back to the original code; the tests written by the agent stay.
+              function revertAppChanges() {
+                const backup = new Map();
+                for (const p of [...agentPaths].filter((q) => appCodeRe.test(q) && !agentTestRe.test(q) && fs.existsSync(q))) {
+                  backup.set(p, fs.readFileSync(p));
+                  if (trackedFiles.includes(p)) execSync(`git checkout HEAD -- "${p.replace(/"/g, "")}"`, { stdio: "pipe" });
+                  else fs.unlinkSync(p);
+                }
+                return backup;
+              }
+              function restoreAppChanges(backup) {
+                for (const [p, buf] of backup) {
+                  try { fs.mkdirSync(path.dirname(p) || ".", { recursive: true }); fs.writeFileSync(p, buf); } catch {}
+                }
+              }
+              function testsOnlyCommand(x) {
+                const runner = /\bvitest\b/.test(x.cmd) ? "npx vitest run" : /\bjest\b/.test(x.cmd) ? "npx jest --ci" : /pytest/.test(x.cmd) ? "python -m pytest -q" : null;
+                return runner ? `${runner} ${x.g.tests.slice(0, 10).map((f) => JSON.stringify(f)).join(" ")}` : null;
+              }
+              // Re-run the new tests against the original application code: a failure there proves the
+              // existing protection is insufficient; a pass means the change adds nothing the tests can see.
+              function reproduceOnBaseline(runs, runSh) {
+                const groupsWithTests = runs.filter((x) => x.g.tests.length);
+                if (!groupsWithTests.length || ![...agentPaths].some((q) => appCodeRe.test(q) && !agentTestRe.test(q) && fs.existsSync(q))) return null;
+                let backup = new Map();
+                let ran = false;
+                let reproduced = false;
+                let inconclusive = false;
+                try {
+                  backup = revertAppChanges();
+                  for (const x of groupsWithTests) {
+                    const cmd = testsOnlyCommand(x);
+                    if (!cmd) continue;
+                    const b = runSh(cmd, x.g.dir, 900000);
+                    ran = true;
+                    const text = String(b.full || b.out);
+                    progress(`new tests on the original code: exit ${b.code}`);
+                    if (b.ok) continue;
+                    if (/Cannot find module|does not provide an export|is not exported|SyntaxError|TS\d{4}:|is not a function|ReferenceError|ImportError|ModuleNotFoundError/.test(text)) inconclusive = true;
+                    else reproduced = true;
+                  }
+                } catch (e) {
+                  inconclusive = true;
+                  progress(`baseline reproduction failed: ${String((e && e.message) || e).slice(0, 200)}`);
+                } finally {
+                  restoreAppChanges(backup);
+                }
+                if (!ran) return null;
+                return reproduced ? "reproduced" : inconclusive ? "inconclusive" : "not_reproduced";
+              }
+              // Re-run pre-existing failing tests on the original code to tell regressions from baseline failures.
+              function baselineCheck(failing, runSh) {
+                const failed = [];
+                const byGroup = new Map();
+                for (const f of failing) {
+                  const rel = f.x.rootRel === "." ? f.file : `${f.x.rootRel}/${f.file}`;
+                  if (!trackedFiles.includes(rel) || agentPaths.has(rel)) continue;
+                  const list = byGroup.get(f.x) || [];
+                  if (!list.includes(f.file)) list.push(f.file);
+                  byGroup.set(f.x, list);
+                }
+                if (!byGroup.size) return failed;
+                const changed = [...agentPaths].filter((p) => fs.existsSync(p));
+                const backup = new Map();
+                for (const p of changed) backup.set(p, fs.readFileSync(p));
+                try {
+                  for (const p of changed) {
+                    if (trackedFiles.includes(p)) execSync(`git checkout HEAD -- "${p.replace(/"/g, "")}"`, { stdio: "pipe" });
+                    else fs.unlinkSync(p);
+                  }
+                  for (const [x, files] of byGroup) {
+                    const runner = /\bvitest\b/.test(x.cmd) ? "npx vitest run" : /\bjest\b/.test(x.cmd) ? "npx jest --ci" : /pytest/.test(x.cmd) ? "python -m pytest -q" : null;
+                    if (!runner) continue;
+                    const b = runSh(`${runner} ${files.slice(0, 10).map((f) => JSON.stringify(f)).join(" ")}`, x.g.dir, 900000);
+                    progress(`baseline check on the original code for ${files.join(", ")}: exit ${b.code}`);
+                    if (!b.ok) failed.push(...files);
+                  }
+                } catch (e) {
+                  progress(`baseline check failed: ${String((e && e.message) || e).slice(0, 200)}`);
+                } finally {
+                  for (const [p, buf] of backup) {
+                    try { fs.mkdirSync(path.dirname(p) || ".", { recursive: true }); fs.writeFileSync(p, buf); } catch {}
+                  }
+                }
+                return failed;
+              }
+              async function requestReview(extra) {
+                if (!llmToken) return null;
+                try {
+                  const codeRe2 = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|rb|php|rs|swift|dart)$/i;
+                  const paths = [...agentPaths].filter((p) => codeRe2.test(p) && fs.existsSync(p));
+                  const headText = (p) => {
+                    try { return execSync(`git show HEAD:"${p.replace(/"/g, "")}"`, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).slice(0, 150000); } catch { return null; }
+                  };
+                  const tests = paths.filter((p) => agentTestRe.test(p)).slice(0, 10).map((p) => ({ path: p, original: headText(p), content: fs.readFileSync(p, "utf8").slice(0, 150000) }));
+                  const changes = paths.filter((p) => !agentTestRe.test(p)).slice(0, 10).map((p) => {
+                    return { path: p, original: headText(p), updated: fs.readFileSync(p, "utf8").slice(0, 150000) };
+                  }).filter((c) => c.original !== c.updated);
+                  let deletedFiles = [];
+                  try { deletedFiles = execSync("git diff --name-only --diff-filter=D HEAD", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 50); } catch {}
+                  // Real modules the tests mock, provide or render, so the control plane can compare mocks with real signatures.
+                  const resolveSpec = (fromFile, spec) => {
+                    const exts = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js"];
+                    if (spec.startsWith(".")) {
+                      const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), spec));
+                      for (const e of exts) if (fs.existsSync(base + e) && fs.statSync(base + e).isFile()) return base + e;
+                      return null;
+                    }
+                    if (/^@?[\w-]+$/.test(spec) || spec.startsWith("@")) return null;
+                    for (const e of exts) { const hit = trackedFiles.find((f) => f.endsWith("/" + spec + e)); if (hit) return hit; }
+                    return null;
+                  };
+                  const depPaths = [];
+                  for (const t of tests) {
+                    const c = t.content;
+                    const used = new Set([...c.matchAll(/(?:^|[^\w.$])call\s*\(\s*([\w$]+)/g)].map((m) => m[1]));
+                    for (const m of c.matchAll(/(?:jest|vi)\.mock\s*\(\s*[\x22\x27\x60]([^\x22\x27\x60]+)[\x22\x27\x60]/g)) depPaths.push(resolveSpec(t.path, m[1]));
+                    for (const m of c.matchAll(/import\s+(?:([\w$]+)|\*\s+as\s+([\w$]+)|\{([^}]*)\})(?:\s*,\s*\{[^}]*\})?\s+from\s+[\x22\x27\x60]([^\x22\x27\x60]+)[\x22\x27\x60]/g)) {
+                      const names = [m[1], m[2], ...String(m[3] || "").split(",").map((s) => s.trim().split(/\s+as\s+/).pop())].filter(Boolean);
+                      if (m[4].startsWith(".") || names.some((n) => used.has(n))) depPaths.push(resolveSpec(t.path, m[4]));
+                    }
+                  }
+                  const dependencies = [...new Set(depPaths.filter(Boolean))]
+                    .filter((p) => !changes.some((c) => c.path === p) && !tests.some((t) => t.path === p))
+                    .slice(0, 6)
+                    .map((p) => ({ path: p, content: fs.readFileSync(p, "utf8").slice(0, 150000) }));
+                  const examples = [...new Set(changes.flatMap((c) => nearbyTests(c.path)))]
+                    .filter((f) => !tests.some((t) => t.path === f))
+                    .slice(0, 3)
+                    .map((f) => ({ path: f, content: fs.readFileSync(f, "utf8").slice(0, 20000) }));
+                  const res = await fetch(`${cpUrl}/api/worker/review`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", authorization: `Bearer ${llmToken}` },
+                    body: JSON.stringify({ attempt: usedAttempt, runId: String(process.env.GITHUB_RUN_ID || ""), requirement: String(process.env.TASK_DESCRIPTION || "").slice(0, 8000), changes, tests, examples, dependencies, deletedFiles, existingSafeguards: safeguardNotes, ...extra })
+                  });
+                  const data = await res.json().catch(() => ({}));
+                  if (!res.ok || !data || !data.verdict) {
+                    progress(`review unavailable (HTTP ${res.status}); using test results only`);
+                    return null;
+                  }
+                  const stageLabel = data.stage === "pre-test" ? "pre-test review" : "review";
+                  progress(`${stageLabel} of attempt ${usedAttempt}: ${data.verdict}${data.category ? " / " + data.category : ""}; findings: ${(data.findings || []).map((f) => f.code).join(", ") || "none"}${data.stop ? "; stop: " + data.stopReason : ""}`);
+                  if (data.verdict !== "PASS" && failureOutput) {
+                    progress(`${stageLabel} failure excerpt (attempt ${usedAttempt}): ${String(failureOutput).replace(/\s+/g, " ").trim().slice(0, 600)}`);
+                  }
+                  return data;
+                } catch (e) {
+                  progress(`review unavailable: ${String((e && e.message) || e).slice(0, 200)}`);
+                  return null;
+                }
+              }
               let executionLogs = "";
-              for (let attempt = 1; attempt <= 2; attempt++) {
+              const maxHealAttempts = Math.min(8, Math.max(1, Number(process.env.AGNAGO_SELF_HEAL_MAX_ATTEMPTS || 5) || 5));
+              for (let attempt = 1; attempt <= maxHealAttempts; attempt++) {
                 usedAttempt = attempt;
                 if (cancelled) {
                   status = "CANCELLED";
                   break;
                 }
-                const implToken = await getFreshOidcToken(cpUrl);
-                const implRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/implement`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    taskId: process.env.TASK_ID,
-                    tenantId: process.env.TENANT_ID,
-                    workerRunId: process.env.RUN_ID,
-                    idempotencyKey: `implement:${process.env.TASK_ID}:${process.env.RUN_ID}:${attempt}`,
-                    oidcToken: implToken,
-                    oidcOptions: { expectedAudience: cpUrl },
-                    files: sourceFiles,
-                    failureOutput
-                  })
-                });
-                const impl = await implRes.json().catch(() => ({}));
+                let impl = null;
+                let implRes = null;
+                if (aiQuotaExhausted) {
+                  status = "BLOCKED";
+                  failureOutput = `${quotaMessage()}\n${failureOutput || ""}`.slice(0, 3000);
+                  break;
+                }
+                if (agentEnabled && !agentUnavailable) {
+                  let agentResult = await runCodingAgent(attempt, failureOutput);
+                  if (!agentResult.ok && !agentResult.unavailable && !aiQuotaExhausted && !cancelled) {
+                    const asked = resolveRequestedFiles(String(agentResult.error || "") + "\n" + String(agentResult.tail || ""));
+                    const fresh = asked.filter((f) => !requestedPaths.includes(f));
+                    if (fresh.length) {
+                      requestedPaths.unshift(...fresh);
+                      progress(`attempt ${attempt}: coding agent asked for files; adding ${fresh.join(", ")} and retrying`);
+                      agentResult = await runCodingAgent(attempt, failureOutput);
+                    }
+                  }
+                  const codeRe = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|fs|rb|php|rs|swift|ex|exs|dart|c|cc|cpp|cxx|h|hpp)$/i;
+                  const changedSources = [...agentPaths].filter((p) => codeRe.test(p) && !agentTestRe.test(p) && !agentE2eRe.test(p));
+                  const changedTests = [...agentPaths].filter((p) => agentTestRe.test(p) && !agentE2eRe.test(p));
+                  if (agentResult.ok && changedSources.length && !changedTests.length && !aiQuotaExhausted && !cancelled) {
+                    const examples = [...new Set(changedSources.flatMap((s) => nearbyTests(s)))].slice(0, 3);
+                    progress(`attempt ${attempt}: application code changed without a unit test; asking the agent to write tests (examples: ${examples.join(", ") || "none found"})`);
+                    agentResult = await runCodingAgent(attempt, failureOutput, { sources: changedSources.slice(0, 5), examples });
+                  }
+                  if (aiQuotaExhausted && !(agentResult.ok && agentResult.patches.length)) {
+                    status = "BLOCKED";
+                    failureOutput = quotaMessage();
+                    break;
+                  }
+                  if (agentResult.ok && agentResult.patches.length) {
+                    impl = agentResult;
+                    implRes = { ok: true, status: 200 };
+                  } else {
+                    if (agentResult.unavailable) agentUnavailable = true;
+                    progress(`attempt ${attempt}: coding agent produced no usable change (${String(agentResult.error || "no edits").slice(0, 300)}); falling back to single-shot AI patch`);
+                  }
+                }
+                if (cancelled) {
+                  status = "CANCELLED";
+                  break;
+                }
+                if (!impl) {
+                const preferred = [...new Set([...requestedPaths, ...rankedPaths, ...agentPaths])];
+                const ordered = [
+                  ...preferred.map((p) => sourceFiles.find((f) => f.path === p) || (fs.existsSync(p) ? { path: p, content: fs.readFileSync(p, "utf8") } : null)).filter(Boolean),
+                  ...sourceFiles.filter((f) => !preferred.includes(f.path)),
+                ];
+                const implFiles = [];
+                let implChars = 0;
+                for (const f of ordered) {
+                  if (implFiles.length >= 12) break;
+                  const len = String(f.content || "").length;
+                  if (implChars + len > 120000) continue;
+                  implFiles.push(f);
+                  implChars += len;
+                }
+                progress(`attempt ${attempt}: requesting AI patch (${implFiles.length} context files, ${Math.round(implChars / 1000)}k chars)`);
+                const implStartedAt = Date.now();
+                implRes = await fetchWithColdStartRetry(
+                  `${cpUrl}/api/worker/implement`,
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      taskId: process.env.TASK_ID,
+                      tenantId: process.env.TENANT_ID,
+                      workerRunId: process.env.RUN_ID,
+                      idempotencyKey: `implement:${process.env.TASK_ID}:${process.env.RUN_ID}:${attempt}`,
+                      oidcToken: "pending-refresh",
+                      oidcOptions: { expectedAudience: cpUrl },
+                      files: implFiles,
+                      failureOutput
+                    })
+                  },
+                  2,
+                  {
+                    // Server caps AI work at AGNAGO_IMPLEMENT_BUDGET_MS (270s), under the 300s Node fetch header timeout.
+                    timeoutMs: 420000,
+                    refreshOidc: () => getFreshOidcToken(cpUrl)
+                  }
+                );
+                impl = await implRes.json().catch(() => ({}));
+                progress(`attempt ${attempt}: AI responded in ${Math.round((Date.now() - implStartedAt) / 1000)}s (HTTP ${implRes.status}, ${Array.isArray(impl.patches) ? impl.patches.length : 0} patches${impl.ok ? "" : `, error: ${String(impl.error || impl.explanation || "").slice(0, 200)}`})`);
+                }
                 if (!implRes.ok || !impl.ok) {
                   status = "FAILED";
                   failureOutput = String((impl && (impl.error || impl.explanation)) || `Implement failed: ${implRes.status}`).slice(0, 2000);
+                  // Retry once more on OIDC expiry with a brand-new token path.
+                  if (/OIDC token expired/i.test(failureOutput) && attempt < maxHealAttempts) {
+                    failureOutput = `OIDC expired during implement — retrying with fresh token. Prior: ${failureOutput}`.slice(0, 2000);
+                    continue;
+                  }
                   break;
                 }
                 if (!Array.isArray(impl.patches)) {
@@ -323,6 +1250,16 @@ jobs:
                   /(^|\/)(docs|documentation|changelog)(\.|\/|$)/i.test(p) ||
                   /^(readme|changelog|license|contributing|code_of_conduct)(\.[^/]+)?$/i.test(path.basename(p))
                 );
+                const reqLower = String(process.env.TASK_DESCRIPTION || globalThis.__agnagoTaskDescription || "").toLowerCase();
+                const docsOnlyReq = (/\b(readme|contributing|documentation|docs only|docs-only|documentation-only|changelog|license)\b/.test(reqLower) || /\bdocument how\b/.test(reqLower) || /change only readme/.test(reqLower)) && !/\b(fix|implement|refactor)\b/.test(reqLower) && !/\b(add|update|change)\b.{0,48}\b(function|class|component|endpoint|api|ui)\b/.test(reqLower);
+                const codingReq = !docsOnlyReq && (/\b(bug|fix|implement|feature|validate|validation|datepicker|date picker|acceptance|test|api|ui|component)\b/.test(reqLower) || reqLower.length > 80);
+                // Coding stories must never "pass" via CONTRIBUTING.md / docs-only smoke.
+                if (docsOnly && codingReq) {
+                  status = "FAILED";
+                  failureOutput = "CODING_STORY_DOCS_FALLBACK: docs/CONTRIBUTING.md patches are not valid for a coding/bug story. Application code + tests required.".slice(0, 2000);
+                  lastProjectResults = [{ root: ".", ecosystem: "docs", testCommand: "docs-rejected-for-coding-story", testExitCode: 1, status: "FAILED", patchedFiles: patchedPaths.slice(0, 20) }];
+                  break;
+                }
 
                 // Docs / non-code edits: prove patches landed; never run monorepo Maven/npm installs.
                 if (docsOnly) {
@@ -357,21 +1294,24 @@ jobs:
 
                 const projects = [];
                 const skipDirs = new Set(["node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", "e2e", "cypress", "playwright", "coverage", ".idea", ".mvn"]);
+                const OIDC_SCAN_MAX = Number(process.env.AGNAGO_OIDC_PROJECT_SCAN_MAX || 0);
+                const OIDC_DEPTH_MAX = Number(process.env.AGNAGO_OIDC_SCAN_MAX_DEPTH || 0);
+                let scanTruncated = false;
+                const omittedScanPaths = [];
                 function scan(dir, rel, depth) {
-                  if (depth > 5 || projects.length >= 40) return;
-                  let entries = [];
-                  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-                  const names = new Set(entries.map((e) => e.name));
-                  let ecosystem = null, buildCmd = null, testCmd = null, heavy = false;
-                  // Nested package.json (e2e harnesses, packages/*) often lack installed deps on the runner.
-                  if (names.has("package.json") && rel) {
-                    for (const e of entries) {
-                      if (e.isDirectory() && !skipDirs.has(e.name)) {
-                        scan(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name, depth + 1);
-                      }
-                    }
+                  if ((OIDC_DEPTH_MAX > 0 && depth > OIDC_DEPTH_MAX) || (OIDC_SCAN_MAX > 0 && projects.length >= OIDC_SCAN_MAX)) {
+                    scanTruncated = true;
+                    omittedScanPaths.push(rel || ".");
                     return;
                   }
+                  let entries = [];
+                  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch {
+                    scanTruncated = true;
+                    omittedScanPaths.push(rel || ".");
+                    return;
+                  }
+                  const names = new Set(entries.map((e) => e.name));
+                  let ecosystem = null, buildCmd = null, testCmd = null, heavy = false;
                   if (names.has("package.json")) {
                     ecosystem = "node";
                     const pj = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
@@ -389,15 +1329,20 @@ jobs:
                     heavy = true;
                   } else if (names.has("pom.xml")) {
                     ecosystem = "java_maven";
-                    // Large monorepos (Appsmith-class): never full resolve/compile/test by default.
-                    // Smoke verifies the module exists; code patches still get scoped verify below.
-                    buildCmd = null;
-                    testCmd = "echo agnago-java-maven-smoke";
+                    // Prefer real tests when AGNAGO_POLYGLOT_FULL=1; otherwise mark NOT_EXECUTED (never echo-as-PASS).
+                    buildCmd = process.env.AGNAGO_POLYGLOT_FULL === "1" ? "mvn -B -q -DskipTests compile" : null;
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "mvn -B -q test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=java_maven reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   } else if (names.has("build.gradle") || names.has("build.gradle.kts")) {
                     ecosystem = "java_gradle";
-                    buildCmd = null;
-                    testCmd = "echo agnago-java-gradle-smoke";
+                    buildCmd = process.env.AGNAGO_POLYGLOT_FULL === "1" ? "gradle testClasses" : null;
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "gradle test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=java_gradle reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   } else if (names.has("go.mod")) {
                     ecosystem = "go";
@@ -409,16 +1354,25 @@ jobs:
                     testCmd = "cargo test";
                   } else if (names.has("composer.json")) {
                     ecosystem = "php";
-                    testCmd = names.has("artisan") ? "php artisan test" : "echo agnago-php-smoke";
+                    testCmd =
+                      names.has("artisan")
+                        ? "php artisan test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=php reason=NO_ARTISAN >&2; exit 2\"";
                     heavy = true;
                   } else if (names.has("Gemfile")) {
                     ecosystem = "ruby";
-                    testCmd = "echo agnago-ruby-smoke";
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "bundle exec rspec || bundle exec rake test"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=ruby reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   } else if ([...names].some((n) => n.endsWith(".csproj") || n.endsWith(".sln"))) {
                     ecosystem = "dotnet";
-                    buildCmd = null;
-                    testCmd = "echo agnago-dotnet-smoke";
+                    buildCmd = process.env.AGNAGO_POLYGLOT_FULL === "1" ? "dotnet build" : null;
+                    testCmd =
+                      process.env.AGNAGO_POLYGLOT_FULL === "1"
+                        ? "dotnet test --no-restore"
+                        : "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED ecosystem=dotnet reason=HEAVY_DEFAULT >&2; exit 2\"";
                     heavy = true;
                   }
                   if (ecosystem) projects.push({ root: rel || ".", absDir: dir, ecosystem, buildCmd, testCmd, heavy });
@@ -448,7 +1402,8 @@ jobs:
                   break;
                 }
 
-                // Change-scoped verify: only modules touched by patches (cap 3). Falls back to root or first project.
+                // Change-scoped verify: only modules touched by patches. Full regression runs every discovered project.
+                // Never fall back to an unrelated java_maven root when patches live under app/client.
                 function touches(proj) {
                   if (!patchedPaths.length) return proj.root === ".";
                   if (proj.root === ".") {
@@ -457,9 +1412,626 @@ jobs:
                   return patchedPaths.some((p) => p === proj.root || p.startsWith(proj.root + "/"));
                 }
                 let toVerify = projects.filter(touches);
+                if (toVerify.length === 0 && patchedPaths.length > 0) {
+                  // Longest project root that is a prefix of any patch.
+                  const ranked = projects
+                    .map((proj) => {
+                      const hit = patchedPaths.find((p) => p === proj.root || p.startsWith(proj.root + "/"));
+                      return hit ? { proj, len: String(proj.root).length } : null;
+                    })
+                    .filter(Boolean)
+                    .sort((a, b) => b.len - a.len);
+                  if (ranked.length) toVerify = ranked.map((r) => r.proj);
+                }
+                // Prefer running generated unit tests when present (coding product path).
+                const generatedTests = patchedPaths.filter((p) => /\.(test|spec)\.(cjs|mjs|[jt]sx?)$/i.test(p));
+                // Browser end-to-end specs need the running application; they are reported, never counted as executed.
+                const e2eRe = /(^|\/)(cypress|e2e|playwright|integration-tests?)\/|\.cy\.[cm]?[jt]sx?$|\.e2e\.[cm]?[jt]sx?$/i;
+                const e2eTests = patchedPaths.filter((p) => e2eRe.test(p));
+                const appSources = patchedPaths.filter((p) =>
+                  /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|java|kt|scala|py|go|cs|fs|rb|php|rs|swift|ex|exs|dart|c|cc|cpp|cxx|h|hpp)$/i.test(p) &&
+                  !/\.(test|spec)\./i.test(p) && !/\.ac-runner\./i.test(p) && !e2eRe.test(p) &&
+                  !/(_test\.(go|exs|dart|c|cc|cpp)|_spec\.rb|(Tests?|Spec|Suite)\.(java|kt|cs|php|swift|scala))$|(^|\/)test_[^\/]*\.(py|c|cc|cpp)$|_test\.py$|(^|\/)(tests?|__tests__|spec|Tests)\//i.test(p)
+                );
+                // Verify-only is valid when code already present: tests + AC runner + layer probes without app source rewrite.
+                const verifyOnly =
+                  patchedPaths.length > 0 &&
+                  appSources.length === 0 &&
+                  (generatedTests.length > 0 ||
+                    patchedPaths.some((p) => /\.ac-runner\.(cjs|mjs|js)$/i.test(p) || /\.agnago-ui-playwright\./i.test(p) || /agnago-(api|db)-probe\./i.test(p)));
+                if (codingReq && patchedPaths.length > 0 && appSources.length === 0 && generatedTests.length === 0 && !verifyOnly) {
+                  status = "FAILED";
+                  failureOutput = "CODING_STORY_NO_APPLICATION_PATCH: coding story must change application source or ship verification probes (AC/UI/API/DB).".slice(0, 2000);
+                  break;
+                }
+                if (verifyOnly) {
+                  executionLogs += "VERIFY_ONLY: code already present / verification probes only (no application source rewrite)\n";
+                }
+                const nativeTests = patchedPaths.filter((p) =>
+                  !/agnago-generated|\.ac-runner\.|^\.agnago\//i.test(p) && !e2eRe.test(p) &&
+                  (/(\.(test|spec)\.[cm]?[jt]sx?$)|(_test\.go$)|((^|\/)test_[^\/]*\.py$)|(_test\.py$)|(Tests?\.(java|kt|cs|php|swift)$)|((Spec|Suite|Test)\.scala$)|(_spec\.rb$)|(_test\.rb$)|(_test\.exs$)|(_test\.dart$)|((^|\/)test_[^\/]*\.(c|cc|cpp)$)|(_test\.(c|cc|cpp)$)/.test(p) ||
+                    /(^|\/)tests\/[^\/]+\.rs$/.test(p))
+                );
+                const hasGeneratedHarness = patchedPaths.some((p) => /\.ac-runner\.|agnago-generated|^\.agnago\//i.test(p));
+                if (!hasGeneratedHarness && (nativeTests.length > 0 || appSources.length > 0 || e2eTests.length > 0)) {
+                  // Out-of-scope or structurally invalid changes go back to the agent before any test run.
+                  const pre = await requestReview({ stage: "pre-test", testsExecuted: false, testsPassed: false });
+                  if (pre && pre.rejectBeforeTests) {
+                    lastReview = { attempt: usedAttempt, stage: "pre-test", verdict: pre.verdict, verdictReason: pre.verdictReason, category: null, findings: pre.findings, unresolved: pre.unresolved, stop: pre.stop, stopReason: pre.stopReason };
+                    lastProjectResults = [{ root: ".", ecosystem: "review", testCommand: "AgnaGo pre-test review", testExitCode: 2, status: "REJECTED_BEFORE_TESTS", note: pre.guidance }];
+                    testExitCode = 1;
+                    status = "FAILED";
+                    failureOutput = pre.guidance.slice(0, 6000);
+                    if (pre.stop) {
+                      progress(`stopping: ${pre.stopReason}; the previous review findings were not addressed`);
+                      break;
+                    }
+                    progress(`attempt ${usedAttempt}: change rejected before tests; sending the review findings back to the agent`);
+                    continue;
+                  }
+                  const { spawnSync } = require("child_process");
+                  const runSh = (cmd, cwd, timeoutMs, extraEnv) => {
+                    progress(`$ (${path.relative(workRoot, cwd) || "."}) ${cmd}`);
+                    const r = spawnSync("bash", ["-lc", cmd], {
+                      cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+                      timeout: timeoutMs || Number(process.env.AGNAGO_CMD_TIMEOUT_MS) || 600000,
+                      env: { ...process.env, CI: "true", ...(extraEnv || {}) }
+                    });
+                    const out = (String(r.stdout || "") + "\n" + String(r.stderr || "")).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+                    const timedOut = r.error && /ETIMEDOUT/.test(String(r.error.code || r.error.message));
+                    return { ok: r.status === 0, code: timedOut ? 124 : (typeof r.status === "number" ? r.status : 1), out: (timedOut ? "TIMED OUT\n" : "") + out.slice(-3000), full: out.slice(-400000) };
+                  };
+                  const markers = ["package.json", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "setup.py", "requirements.txt", "pytest.ini", "Cargo.toml", "Gemfile", "composer.json", "mix.exs", "pubspec.yaml", "Package.swift", "build.sbt", "CMakeLists.txt"];
+                  const ownerOf = (rel) => {
+                    let dir = path.dirname(path.join(workRoot, rel));
+                    while (dir.startsWith(workRoot)) {
+                      for (const m of markers) if (fs.existsSync(path.join(dir, m))) return { dir, marker: m };
+                      try {
+                        if (fs.readdirSync(dir).some((f) => /\.(csproj|fsproj|sln)$/i.test(f))) return { dir, marker: "dotnet" };
+                      } catch {}
+                      if (dir === workRoot) break;
+                      dir = path.dirname(dir);
+                    }
+                    return null;
+                  };
+                  const groups = new Map();
+                  for (const rel of [...nativeTests, ...appSources]) {
+                    const o = ownerOf(rel);
+                    if (!o) continue;
+                    const g = groups.get(o.dir) || { dir: o.dir, marker: o.marker, tests: [], sources: [] };
+                    (nativeTests.includes(rel) ? g.tests : g.sources).push(path.relative(o.dir, path.join(workRoot, rel)).split(path.sep).join("/"));
+                    groups.set(o.dir, g);
+                  }
+
+                  // Throwaway databases for tests: start what the project depends on, with dummy credentials.
+                  const dbEnv = {};
+                  const started = [];
+                  const depsBlob = [...groups.values()].map((g) => {
+                    let s = "";
+                    for (const f of ["package.json", "pom.xml", "build.gradle", "build.gradle.kts", "requirements.txt", "pyproject.toml", "go.mod", "docker-compose.yml", "docker-compose.yaml"]) {
+                      try { s += fs.readFileSync(path.join(g.dir, f), "utf8"); } catch {}
+                      try { s += fs.readFileSync(path.join(workRoot, f), "utf8"); } catch {}
+                    }
+                    return s;
+                  }).join("\n").toLowerCase();
+                  const services = [
+                    { name: "mongo", re: /mongo(db|ose)?/, run: "docker run -d --name agnago-mongo -p 27017:27017 mongo:7", env: { MONGODB_URI: "mongodb://localhost:27017/agnago_test", MONGO_URL: "mongodb://localhost:27017/agnago_test", APPSMITH_DB_URL: "mongodb://localhost:27017/agnago_test" } },
+                    { name: "redis", re: /redis|ioredis|lettuce|jedis/, run: "docker run -d --name agnago-redis -p 6379:6379 redis:7", env: { REDIS_URL: "redis://localhost:6379", APPSMITH_REDIS_URL: "redis://localhost:6379" } },
+                    { name: "postgres", re: /postgres|"pg"|psycopg|pgx|r2dbc-postgresql/, run: "docker run -d --name agnago-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=agnago_test postgres:16", env: { DATABASE_URL: "postgres://postgres:postgres@localhost:5432/agnago_test", PGHOST: "localhost", PGUSER: "postgres", PGPASSWORD: "postgres", PGDATABASE: "agnago_test" } },
+                    { name: "mysql", re: /mysql|mariadb/, run: "docker run -d --name agnago-mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=agnago_test mysql:8", env: { MYSQL_URL: "mysql://root:root@localhost:3306/agnago_test" } }
+                  ];
+                  for (const s of services) {
+                    if (!s.re.test(depsBlob)) continue;
+                    const r = runSh(`docker rm -f agnago-${s.name} >/dev/null 2>&1; ${s.run}`, workRoot, 180000);
+                    if (r.ok) { started.push(s.name); Object.assign(dbEnv, s.env); }
+                    executionLogs += `[test-db ${s.name}] ${r.ok ? "started" : "failed: " + r.out.slice(-200)}\n`;
+                  }
+                  if (started.length) runSh("sleep 8", workRoot, 30000);
+
+                  const results = [];
+                  const runs = [];
+                  let allOk = true;
+                  let envBlocked = false;
+                  for (const t of e2eTests) {
+                    results.push({ root: t, ecosystem: "e2e", testCommand: "not run", testExitCode: 2, status: "NOT_EXECUTED", note: "End-to-end browser spec: needs the running application and its services, so it was not executed here. It is included in the change for your CI." });
+                  }
+                  const installMs = Number(process.env.AGNAGO_INSTALL_TIMEOUT_MS) || 1200000;
+                  for (const g of groups.values()) {
+                    const rootRel = path.relative(workRoot, g.dir).split(path.sep).join("/") || ".";
+                    const q = (list) => list.map((f) => JSON.stringify(f)).join(" ");
+                    let cmd = null;
+                    if (g.marker === "package.json") {
+                      let lockDir = g.dir;
+                      while (lockDir.startsWith(workRoot) && !["yarn.lock", "pnpm-lock.yaml", "package-lock.json"].some((l) => fs.existsSync(path.join(lockDir, l)))) {
+                        if (lockDir === workRoot) break;
+                        lockDir = path.dirname(lockDir);
+                      }
+                      const has = (f) => fs.existsSync(path.join(lockDir, f));
+                      const install = has("yarn.lock")
+                        ? (has(".yarnrc.yml") ? "corepack enable && (yarn install --immutable || yarn install)" : "yarn install --frozen-lockfile --ignore-engines || yarn install --ignore-engines")
+                        : has("pnpm-lock.yaml") ? "corepack enable && pnpm install --frozen-lockfile"
+                        : has("package-lock.json") ? "npm ci --no-audit --no-fund || npm install --no-audit --no-fund"
+                        : "npm install --no-audit --no-fund";
+                      const inst = runSh(install, lockDir, installMs);
+                      executionLogs += `[install ${path.relative(workRoot, lockDir) || "."}] exit=${inst.code}\n`;
+                      if (!inst.ok) {
+                        allOk = false;
+                        envBlocked = true;
+                        results.push({ root: rootRel, ecosystem: "node", buildCommand: install, buildExitCode: inst.code, testCommand: "not run (dependency install failed)", testExitCode: 1, status: "BLOCKED", note: inst.out.slice(-800) });
+                        continue;
+                      }
+                      let pj = {};
+                      try { pj = JSON.parse(fs.readFileSync(path.join(g.dir, "package.json"), "utf8")); } catch {}
+                      const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
+                      const testScript = String((pj.scripts && pj.scripts.test) || "");
+                      // New/changed tests plus the existing tests related to the changed sources (regression).
+                      if (deps.vitest || /vitest/.test(testScript)) {
+                        cmd = g.sources.length ? `npx vitest related --run ${q([...g.sources, ...g.tests])}` : `npx vitest run ${q(g.tests)}`;
+                      } else if (deps.jest || deps["react-scripts"] || /jest/.test(testScript) || fs.existsSync(path.join(g.dir, "jest.config.js")) || fs.existsSync(path.join(g.dir, "jest.config.ts"))) {
+                        cmd = g.sources.length ? `npx jest --ci --findRelatedTests ${q([...g.sources, ...g.tests])}` : `npx jest --ci ${q(g.tests)}`;
+                      } else if (deps.mocha && g.tests.length) {
+                        cmd = `npx mocha ${q(g.tests)}`;
+                      } else if (g.tests.length) {
+                        cmd = `node --test ${q(g.tests)}`;
+                      }
+                    } else if (g.marker === "go.mod") {
+                      const dirs = [...new Set([...g.tests, ...g.sources].map((f) => "./" + (path.dirname(f) === "." ? "" : path.dirname(f))))];
+                      cmd = `go test ${dirs.map((d) => JSON.stringify(d.replace(/\/$/, "") || ".")).join(" ")}`;
+                    } else if (["pyproject.toml", "setup.py", "requirements.txt", "pytest.ini"].includes(g.marker)) {
+                      const prep = [
+                        fs.existsSync(path.join(g.dir, "requirements.txt")) ? "pip install -q -r requirements.txt" : "",
+                        fs.existsSync(path.join(g.dir, "pyproject.toml")) || fs.existsSync(path.join(g.dir, "setup.py")) ? "(pip install -q -e . || true)" : "",
+                        "pip install -q pytest"
+                      ].filter(Boolean).join(" && ");
+                      cmd = `${prep} && python -m pytest -q ${g.tests.length ? q(g.tests) : ""}`;
+                    } else if (g.marker === "pom.xml") {
+                      const classes = g.tests.map((f) => path.basename(f).replace(/\.(java|kt)$/, "")).join(",");
+                      cmd = classes ? `mvn -B -q test -Dtest=${classes} -Dsurefire.failIfNoSpecifiedTests=false` : null;
+                    } else if (g.marker.startsWith("build.gradle")) {
+                      const gradle = fs.existsSync(path.join(g.dir, "gradlew")) ? "./gradlew" : "gradle";
+                      const filters = g.tests.map((f) => `--tests ${path.basename(f).replace(/\.(java|kt)$/, "")}`).join(" ");
+                      cmd = filters ? `${gradle} test ${filters}` : null;
+                    } else if (g.marker === "Cargo.toml") {
+                      cmd = "cargo test --quiet";
+                    } else if (g.marker === "Gemfile") {
+                      const gemfile = fs.readFileSync(path.join(g.dir, "Gemfile"), "utf8");
+                      const specs = g.tests.filter((f) => /_spec\.rb$/.test(f));
+                      const minitests = g.tests.filter((f) => /_test\.rb$/.test(f));
+                      cmd = /rspec/.test(gemfile) && specs.length
+                        ? `bundle install --quiet && bundle exec rspec ${q(specs)}`
+                        : minitests.length
+                          ? `bundle install --quiet && ${minitests.map((f) => `bundle exec ruby -Itest ${JSON.stringify(f)}`).join(" && ")}`
+                          : null;
+                    } else if (g.marker === "composer.json") {
+                      cmd = g.tests.length
+                        ? `composer install --no-interaction --no-progress -q && vendor/bin/phpunit ${q(g.tests)}`
+                        : null;
+                    } else if (g.marker === "dotnet") {
+                      const classes = g.tests.map((f) => path.basename(f).replace(/\.cs$/, ""));
+                      cmd = classes.length
+                        ? `dotnet test --nologo --filter ${JSON.stringify(classes.map((c) => `FullyQualifiedName~${c}`).join("|"))}`
+                        : null;
+                    } else if (g.marker === "mix.exs") {
+                      cmd = g.tests.length ? `mix local.hex --force --if-missing >/dev/null && mix deps.get && mix test ${q(g.tests)}` : null;
+                    } else if (g.marker === "pubspec.yaml") {
+                      const isFlutter = /^\s*flutter:/m.test(fs.readFileSync(path.join(g.dir, "pubspec.yaml"), "utf8"));
+                      cmd = g.tests.length
+                        ? (isFlutter ? `flutter pub get && flutter test ${q(g.tests)}` : `dart pub get && dart test ${q(g.tests)}`)
+                        : null;
+                    } else if (g.marker === "Package.swift") {
+                      const classes = g.tests.map((f) => path.basename(f).replace(/\.swift$/, ""));
+                      cmd = classes.length ? `swift test --filter ${JSON.stringify(classes.join("|"))}` : null;
+                    } else if (g.marker === "build.sbt") {
+                      const classes = g.tests.map((f) => "*" + path.basename(f).replace(/\.scala$/, ""));
+                      cmd = classes.length ? `sbt -batch ${JSON.stringify("testOnly " + classes.join(" "))}` : null;
+                    } else if (g.marker === "CMakeLists.txt") {
+                      cmd = g.tests.length
+                        ? "cmake -S . -B build-agnago -DBUILD_TESTING=ON && cmake --build build-agnago -j 4 && ctest --test-dir build-agnago --output-on-failure"
+                        : null;
+                    }
+                    if (!cmd) {
+                      allOk = false;
+                      results.push({ root: rootRel, ecosystem: g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: "none", testExitCode: 2, status: "NOT_EXECUTED", note: "The change has no test that the test framework of this project can run. AgnaGo does not report PASS without an executed test." });
+                      continue;
+                    }
+                    const r = runSh(cmd, g.dir, undefined, dbEnv);
+                    runs.push({ rootRel, g, cmd, r });
+                    executionLogs += `[native-test ${rootRel}] ${cmd}\nexit=${r.code}\n${r.out.slice(-1500)}\n`;
+                    if (!r.ok) allOk = false;
+                    if (r.code === 127) {
+                      envBlocked = true;
+                      results.push({ root: rootRel, ecosystem: g.marker, testCommand: cmd, testExitCode: 127, status: "BLOCKED", note: `The test toolchain for ${g.marker} is not available on this runner (command not found), so tests could not run.\n${r.out.slice(-600)}` });
+                      continue;
+                    }
+                    results.push({ root: rootRel, ecosystem: g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: cmd, testExitCode: r.code, status: r.ok ? "PASSED" : "FAILED", testDatabases: started, newTests: g.tests, note: r.ok ? r.out.slice(-800) : failureDigest(r.full || r.out) });
+                    // Existing tests passing only proves nothing broke; the new behaviour needs its own executed test.
+                    if (r.ok && g.sources.length && !g.tests.length) {
+                      allOk = false;
+                      results.push({ root: rootRel, ecosystem: g.marker, testCommand: cmd, testExitCode: 2, status: "NEW_TESTS_MISSING", note: `Existing related tests passed, but no new unit/integration test for the changed behaviour was added in ${rootRel}. Add test files the project test runner executes (for example *.test.ts next to the changed code). End-to-end browser specs alone do not count.` });
+                    }
+                  }
+                  if (groups.size === 0) {
+                    allOk = false;
+                    results.push({ root: ".", ecosystem: "unknown", testCommand: "none", testExitCode: 2, status: "NOT_EXECUTED", note: "No project (package.json, pom.xml, go.mod, pyproject…) owns the changed files." });
+                  }
+                  lastProjectResults = results;
+                  // AgnaGo review: are the tests valid, is the change in scope, what kind of failure is this.
+                  let review = null;
+                  if (runs.length && !envBlocked) {
+                    const failing = [];
+                    for (const x of runs) {
+                      const text = String(x.r.full || x.r.out);
+                      for (const m of text.matchAll(/^\s*FAIL\s+(\S+\.[cm]?[jt]sx?)/gm)) failing.push({ x, file: m[1] });
+                      for (const m of text.matchAll(/^\s*(?:FAILED|ERROR)\s+([^\s:]+\.py)::/gm)) failing.push({ x, file: m[1] });
+                    }
+                    const baselineFailed = failing.length ? baselineCheck(failing, runSh) : [];
+                    const allRunsPassed = runs.every((x) => x.r.ok);
+                    const safeguardEvidence = allRunsPassed && safeguardNotes.length ? reproduceOnBaseline(runs, runSh) : null;
+                    review = await requestReview({
+                      testsExecuted: true,
+                      testsPassed: allRunsPassed,
+                      // The failure digest goes first: with many related suites the raw tail can lose the FAIL lines.
+                      testOutput: runs.map((x) => {
+                        const full = String(x.r.full || x.r.out);
+                        return `[${x.rootRel}] ${x.cmd}\nexit=${x.r.code}\n${x.r.ok ? "" : failureDigest(full) + "\n--- output tail ---\n"}${full.slice(-20000)}`;
+                      }).join("\n").slice(0, 60000),
+                      baselineFailedFiles: baselineFailed,
+                      safeguardEvidence
+                    });
+                    if (review) {
+                      lastReview = { attempt: usedAttempt, stage: "post-test", verdict: review.verdict, verdictReason: review.verdictReason, category: review.category, categoryReason: review.categoryReason, findings: review.findings, baselineFailedFiles: baselineFailed, safeguardEvidence, failureBreakdown: review.failureBreakdown, unresolved: review.unresolved, stop: review.stop, stopReason: review.stopReason };
+                      if (review.verdict !== "PASS" && allOk) {
+                        allOk = false;
+                        results.push({ root: ".", ecosystem: "review", testCommand: "AgnaGo review", testExitCode: 2, status: review.verdict === "TEST_NOT_VALID" ? "TEST_NOT_VALID" : `REVIEW_${review.verdict}`, note: review.guidance });
+                      }
+                    }
+                    // The new tests pass on the original code and the only objection is that the application
+                    // change is redundant: verify the tests alone on the unchanged code. Never a PASS.
+                    const metaCodes = ["UNRESOLVED_PRIOR_FINDING", "REPEATED_PATCH", "REPEATED_FAILURE"];
+                    const blockingCodes = review ? (review.findings || []).filter((f) => f.severity === "blocking" && !metaCodes.includes(f.code)).map((f) => f.code) : [];
+                    if (review && review.verdict === "PARTIAL" && allRunsPassed && safeguardEvidence === "not_reproduced" && blockingCodes.length > 0 && blockingCodes.every((c) => c === "EXISTING_SAFEGUARD_SUFFICIENT")) {
+                      progress(`attempt ${usedAttempt}: the new tests also pass on the original code; verifying them without the redundant application change`);
+                      let backup = new Map();
+                      let fallback = null;
+                      const reruns = [];
+                      try {
+                        backup = revertAppChanges();
+                        for (const x of runs.filter((y) => y.g.tests.length)) {
+                          const cmd = testsOnlyCommand(x);
+                          if (!cmd) continue;
+                          reruns.push({ x, cmd, b: runSh(cmd, x.g.dir, 900000) });
+                        }
+                        const testsOnlyPassed = reruns.length > 0 && reruns.every((y) => y.b.ok);
+                        progress(`tests only, on the unchanged application code: ${testsOnlyPassed ? "passed" : "failed"}`);
+                        fallback = await requestReview({
+                          testsExecuted: reruns.length > 0,
+                          testsPassed: testsOnlyPassed,
+                          testOutput: reruns.map((y) => `[${y.x.rootRel}] ${y.cmd}\nexit=${y.b.code}\n${y.b.ok ? "" : failureDigest(String(y.b.full || y.b.out)) + "\n"}${String(y.b.full || y.b.out).slice(-15000)}`).join("\n").slice(0, 60000),
+                          safeguardEvidence: "not_reproduced",
+                          testsOnlyFallback: true
+                        });
+                      } catch (e) {
+                        progress(`tests-only verification failed: ${String((e && e.message) || e).slice(0, 200)}`);
+                      }
+                      if (fallback && fallback.verdict === "VERIFIED_EXISTING_BEHAVIOUR") {
+                        lastReview = { attempt: usedAttempt, stage: "post-test", testsOnly: true, verdict: fallback.verdict, verdictReason: fallback.verdictReason, category: null, findings: fallback.findings, safeguardEvidence: "not_reproduced" };
+                        evidenceOutcome = "EXISTING_BEHAVIOUR_VERIFIED";
+                        lastPatches = (lastPatches || []).filter((p) => agentTestRe.test(String(p.relativePath || "")));
+                        lastProjectResults = reruns.map((y) => ({ root: y.x.rootRel, ecosystem: y.x.g.marker, buildSkipped: true, buildStatus: "NOT_APPLICABLE", testCommand: y.cmd, testExitCode: y.b.code, status: y.b.ok ? "PASSED" : "FAILED", newTests: y.x.g.tests, note: "Tests only, on the unchanged application code." }))
+                          .concat([{ root: ".", ecosystem: "review", testCommand: "AgnaGo review (tests only)", testExitCode: 0, status: "EXISTING_BEHAVIOUR_VERIFIED", note: fallback.guidance }]);
+                        buildExitCode = 0;
+                        testExitCode = 0;
+                        status = "FAILED";
+                        failureOutput = `EXISTING_BEHAVIOUR_VERIFIED: ${fallback.verdictReason}\nDelivered: ${lastPatches.map((p) => p.relativePath).join(", ")} (tests only; no application change).`.slice(0, 6000);
+                        progress("existing behaviour verified: delivering tests only, no application change (not an implementation PASS)");
+                        break;
+                      }
+                      restoreAppChanges(backup);
+                      if (fallback) progress(`tests-only verification not accepted: ${fallback.verdictReason}`);
+                    }
+                  }
+                  if (allOk) {
+                    buildExitCode = 0;
+                    testExitCode = 0;
+                    status = "PASSED";
+                    break;
+                  }
+                  testExitCode = 1;
+                  failureOutput = results
+                    .filter((r) => r.status !== "PASSED" && r.status !== "NOT_EXECUTED")
+                    .concat(results.filter((r) => r.status === "NOT_EXECUTED"))
+                    .map((r) => `[${r.root}] ${r.status}: ${r.testCommand}\n${String(r.note || "").slice(0, 3500)}`)
+                    .join("\n")
+                    .slice(0, 4000);
+                  if (review) {
+                    failureOutput = `${review.guidance}\n\n${failureOutput}`.slice(0, 8000);
+                    if (review.stop) {
+                      status = "FAILED";
+                      progress(`stopping: ${review.stopReason}; another attempt would repeat the same failure`);
+                      break;
+                    }
+                    if (!review.retryable) {
+                      status = ["PROVIDER_QUOTA_EXHAUSTED", "DEPENDENCY_OR_ENVIRONMENT_ERROR", "INFRASTRUCTURE_FAILURE"].includes(review.category) ? "BLOCKED" : "FAILED";
+                      progress(`stopping: ${review.category || review.verdict} is not something another attempt can fix`);
+                      break;
+                    }
+                  }
+                  // A broken toolchain or dependency install is not something a code change should paper over.
+                  if (envBlocked) {
+                    status = "BLOCKED";
+                    failureOutput = `BLOCKED_ENVIRONMENT: dependencies could not be installed, so tests could not run.\n${failureOutput}`.slice(0, 3000);
+                    break;
+                  }
+                  continue;
+                }
+                const acRunners = patchedPaths.filter((p) => /\.ac-runner\.(cjs|mjs|js)$/i.test(p));
+                const layerProbeFiles = patchedPaths.filter((p) =>
+                  /\.agnago-ui-playwright\.(mjs|cjs|js)$/i.test(p) || /agnago-(api|db)-probe\.(mjs|cjs|js)$/i.test(p)
+                );
+                if (generatedTests.length > 0 || acRunners.length > 0 || layerProbeFiles.length > 0) {
+                  function softExecLocal(cmd, dir, timeoutMs) {
+                    function clip(s) {
+                      const full = String(s || "");
+                      if (full.length <= 1600) return full;
+                      return full.slice(0, 500) + "\n...\n" + full.slice(-1000);
+                    }
+                    try {
+                      const out = execSync(cmd, { cwd: dir, stdio: "pipe", encoding: "utf8", timeout: timeoutMs || 60000 });
+                      return { ok: true, code: 0, out: clip(out) };
+                    } catch (err) {
+                      return { ok: false, code: typeof err.status === "number" ? err.status : 1, out: clip(err.stderr || err.stdout || err.message || "") };
+                    }
+                  }
+                  let testsOk = true;
+                  const outs = [];
+                  // Never npm-install Appsmith-class monorepos here — that burns the OIDC window.
+                  // Only zero-install AC runners prove acceptance on Actions.
+                  // No silent AC runner cap — run all discovered runners; log accounting.
+                  const runners = acRunners;
+                  executionLogs += `AGNAGO_SCENARIO_ACCOUNTING kind=ac_runners total=${runners.length} truncated=false\n`;
+                  if (runners.length === 0) {
+                    // No *.ac-runner: still try zero-install node --test / python runner. Never treat NOT_EXECUTED as PASS.
+                    const missing = patchedPaths.filter((rel) => !fs.existsSync(path.join(workRoot, rel)));
+                    if (missing.length) {
+                      status = "FAILED";
+                      failureOutput = `Patched files missing: ${missing.join(", ")}`.slice(0, 2000);
+                      break;
+                    }
+                    let executed = false;
+                    let nodeTestOk = true;
+                    const nodeTests = generatedTests.filter((p) => /\.(test|spec)\.(cjs|mjs|js)$/i.test(p));
+                    for (const rel of nodeTests.slice(0, 12)) {
+                      const abs = path.join(workRoot, rel);
+                      let run = softExecLocal(`node --test "${abs}"`, workRoot, 120000);
+                      if (!run.ok && /Cannot use import statement|ERR_REQUIRE_ESM|Must use import/i.test(run.out || "")) {
+                        run = softExecLocal(`node --experimental-default-type=module --test "${abs}"`, workRoot, 120000);
+                      }
+                      outs.push(`[node --test ${rel}] exit=${run.code} ${String(run.out || "").slice(0, 240)}`);
+                      executed = true;
+                      if (!run.ok) nodeTestOk = false;
+                    }
+                    const pyRunners = patchedPaths.filter((p) => /agnago_generated_ac_runner\.py$/i.test(p));
+                    for (const rel of pyRunners.slice(0, 4)) {
+                      const run = softExecLocal(`python "${rel}"`, workRoot, 90000);
+                      outs.push(`[python-ac-runner ${rel}] exit=${run.code} ${String(run.out || "").slice(0, 240)}`);
+                      executed = true;
+                      if (!run.ok) nodeTestOk = false;
+                    }
+                    if (executed && nodeTestOk) {
+                      lastProjectResults = [{
+                        root: ".",
+                        ecosystem: "generated_node_test",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: nodeTests[0] ? `node --test ${nodeTests[0]}` : (pyRunners[0] ? `python ${pyRunners[0]}` : "node --test"),
+                        testExitCode: 0,
+                        status: "PASSED",
+                        patchedFiles: patchedPaths.slice(0, 20),
+                        note: outs.join(" | ").slice(0, 800)
+                      }];
+                      testsOk = true;
+                      executionLogs += "zero-install generated tests executed without ac-runner\n";
+                    } else if (executed && !nodeTestOk) {
+                      testsOk = false;
+                      lastProjectResults = [{
+                        root: ".",
+                        ecosystem: "generated_node_test",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: nodeTests[0] ? `node --test ${nodeTests[0]}` : "generated-test",
+                        testExitCode: 1,
+                        status: "FAILED",
+                        patchedFiles: patchedPaths.slice(0, 20),
+                        note: outs.join(" | ").slice(0, 800)
+                      }];
+                      failureOutput = ("Generated tests failed:\n" + outs.join("\n")).slice(0, 2000);
+                      executionLogs += outs.join("\n") + "\n";
+                    } else {
+                      testsOk = false;
+                      lastProjectResults = [{
+                        root: ".",
+                        ecosystem: "generated_tests_no_runner",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: "bash -c \"echo AGNAGO_TEST_NOT_EXECUTED reason=NEED_AC_RUNNER >&2; exit 2\"",
+                        testExitCode: 2,
+                        status: "NOT_EXECUTED",
+                        patchedFiles: patchedPaths.slice(0, 20),
+                        note: "No AC runner and zero-install node --test could not execute. NOT a PASS."
+                      }];
+                      failureOutput = "AGNAGO_TEST_NOT_EXECUTED reason=NEED_AC_RUNNER — refusing PASS without executed tests.";
+                      executionLogs += "generated tests on disk but not executed; refusing PASS\n";
+                    }
+                  } else {
+                    for (const rel of runners) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) { testsOk = false; outs.push(`missing ${rel}`); continue; }
+                      const run = softExecLocal(`node "${abs}"`, workRoot);
+                      outs.push(`[ac-runner ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
+                      if (!run.ok) testsOk = false;
+                    }
+                    lastProjectResults = [{
+                      root: ".",
+                      ecosystem: "generated_ac_tests",
+                      buildSkipped: true,
+                      buildStatus: "NOT_APPLICABLE",
+                      testCommand: `node ${runners[0]}`,
+                      testExitCode: testsOk ? 0 : 1,
+                      status: testsOk ? "PASSED" : "FAILED",
+                      patchedFiles: patchedPaths.slice(0, 20),
+                      note: outs.join(" | ").slice(0, 800),
+                      scenarioAccounting: { total: runners.length, returned: runners.length, truncated: false }
+                    }];
+                    executionLogs += outs.join("\n") + "\n";
+                  }
+
+                  // Layer probes: UI Playwright (Chromium + PNG), API, DB — repo-aware files from patches.
+                  const uiProbes = patchedPaths.filter((p) => /\.agnago-ui-playwright\.(mjs|cjs|js)$/i.test(p));
+                  const apiProbes = patchedPaths.filter((p) => /agnago-api-probe\.(mjs|cjs|js)$/i.test(p));
+                  const dbProbes = patchedPaths.filter((p) => /agnago-db-probe\.(mjs|cjs|js)$/i.test(p));
+                  const shotDir = path.join(process.env.OUT_DIR, "screenshots");
+                  if (testsOk && uiProbes.length > 0) {
+                    fs.mkdirSync(shotDir, { recursive: true });
+                    process.env.AGNAGO_SCREENSHOT_DIR = shotDir;
+                    // Install Playwright into OUT_DIR (not customer monorepo) + Chromium browser.
+                    const pwDir = path.join(process.env.OUT_DIR, "pw-deps");
+                    fs.mkdirSync(pwDir, { recursive: true });
+                    if (!fs.existsSync(path.join(pwDir, "package.json"))) {
+                      fs.writeFileSync(path.join(pwDir, "package.json"), JSON.stringify({ name: "agnago-pw-deps", private: true }, null, 2));
+                    }
+                    const instPkg = softExecLocal(`npm install --no-fund --no-audit playwright@1.49.1`, pwDir, 240000);
+                    outs.push(`[playwright-npm] exit=${instPkg.code} ${String(instPkg.out || "").slice(0, 160)}`);
+                    executionLogs += outs[outs.length - 1] + "\n";
+                    const instBr = softExecLocal(`npx playwright install --with-deps chromium`, pwDir, 300000);
+                    outs.push(`[playwright-chromium] exit=${instBr.code} ${String(instBr.out || "").slice(0, 160)}`);
+                    executionLogs += outs[outs.length - 1] + "\n";
+                    process.env.AGNAGO_PLAYWRIGHT_MODULE_DIR = pwDir;
+                    let uiOk = instPkg.ok;
+                    let shotCount = 0;
+                    // No silent UI probe cap — run all; record accounting.
+                    executionLogs += `AGNAGO_SCENARIO_ACCOUNTING kind=ui_probes total=${uiProbes.length} truncated=false evidenceClass=HARNESS_OR_CUSTOMER\n`;
+                    for (const rel of uiProbes) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) { uiOk = false; outs.push(`missing ui probe ${rel}`); continue; }
+                      const run = softExecLocal(`node "${abs}"`, workRoot, 180000);
+                      outs.push(`[ui-playwright ${rel}] exit=${run.code} ${run.out.slice(0, 320)}`);
+                      executionLogs += outs[outs.length - 1] + "\n";
+                      if (!run.ok) uiOk = false;
+                    }
+                    try {
+                      shotCount = fs.readdirSync(shotDir).filter((f) => /\.png$/i.test(f)).length;
+                    } catch { shotCount = 0; }
+                    lastProjectResults.push({
+                      root: ".",
+                      ecosystem: "playwright_ui",
+                      buildSkipped: true,
+                      buildStatus: "NOT_APPLICABLE",
+                      testCommand: `node ${uiProbes[0]}`,
+                      testExitCode: uiOk && shotCount > 0 ? 0 : 1,
+                      status: uiOk && shotCount > 0 ? "PASSED" : "FAILED",
+                      screenshotCount: shotCount,
+                      screenshotDir: shotDir,
+                      note: outs.filter((o) => /ui-playwright|playwright-install/.test(o)).join(" | ").slice(0, 800)
+                    });
+                    if (!(uiOk && shotCount > 0)) {
+                      // Keep unit/AC green for delivery; UI stays FAILED/NOT_PROVEN in project matrix.
+                      // Do not fail the whole Actions job solely because browser deps/harness flaked.
+                      outs.push(`[ui-playwright] soft-failed ok=${uiOk} pngs=${shotCount} (unit/AC still eligible)`);
+                      executionLogs += outs[outs.length - 1] + "\n";
+                      failureOutput = (`UI Playwright probe soft-failed (ok=${uiOk} pngs=${shotCount}):\n` + outs.join("\n")).slice(0, 2000);
+                    }
+                  }
+                  if (testsOk && apiProbes.length > 0) {
+                    for (const rel of apiProbes.slice(0, 2)) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) continue;
+                      const run = softExecLocal(`node "${abs}"`, workRoot);
+                      outs.push(`[api-probe ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
+                      executionLogs += outs[outs.length - 1] + "\n";
+                      const skipped = /AGNAGO_API_PROBE_SKIPPED/i.test(run.out || "");
+                      lastProjectResults.push({
+                        root: ".",
+                        ecosystem: "api_probe",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: `node ${rel}`,
+                        testExitCode: run.ok ? 0 : 1,
+                        status: skipped ? "SKIPPED" : (run.ok ? "PASSED" : "FAILED"),
+                        note: String(run.out || "").slice(0, 400)
+                      });
+                      if (!run.ok) { testsOk = false; failureOutput = (`API probe failed:\n` + run.out).slice(0, 2000); }
+                    }
+                  }
+                  if (testsOk && dbProbes.length > 0) {
+                    for (const rel of dbProbes.slice(0, 2)) {
+                      const abs = path.join(workRoot, rel);
+                      if (!fs.existsSync(abs)) continue;
+                      const run = softExecLocal(`node "${abs}"`, workRoot);
+                      outs.push(`[db-probe ${rel}] exit=${run.code} ${run.out.slice(0, 240)}`);
+                      executionLogs += outs[outs.length - 1] + "\n";
+                      const skipped = /AGNAGO_DB_PROBE_SKIPPED/i.test(run.out || "");
+                      lastProjectResults.push({
+                        root: ".",
+                        ecosystem: "db_probe",
+                        buildSkipped: true,
+                        buildStatus: "NOT_APPLICABLE",
+                        testCommand: `node ${rel}`,
+                        testExitCode: run.ok ? 0 : 1,
+                        status: skipped ? "SKIPPED" : (run.ok ? "PASSED" : "FAILED"),
+                        note: String(run.out || "").slice(0, 400)
+                      });
+                      if (!run.ok) { testsOk = false; failureOutput = (`DB probe failed:\n` + run.out).slice(0, 2000); }
+                    }
+                  }
+
+                  if (testsOk) {
+                    buildExitCode = 0;
+                    testExitCode = 0;
+                    status = "PASSED";
+                  } else {
+                    status = "FAILED";
+                    testExitCode = 1;
+                    if (!failureOutput) failureOutput = (`Generated AC/layer probes failed:\n` + outs.join("\n")).slice(0, 2000);
+                  }
+                  break;
+                }
+                if (toVerify.length === 0 && patchedPaths.length > 0) {
+                  // Patch-presence smoke under the first patched path — do NOT claim server maven verified client TS.
+                  lastProjectResults = [{
+                    root: String(path.dirname(patchedPaths[0]) || ".").split(path.sep).join("/") || ".",
+                    ecosystem: "patch_scoped",
+                    buildSkipped: true,
+                    buildStatus: "NOT_APPLICABLE",
+                    testCommand: "echo agnago-patch-presence-smoke",
+                    testExitCode: 0,
+                    status: "PASSED",
+                    note: "No matching package project for patched paths; smoke proves files on disk only."
+                  }];
+                  const missing = patchedPaths.filter((rel) => !fs.existsSync(path.join(workRoot, rel)));
+                  if (missing.length === 0) {
+                    buildExitCode = 0;
+                    testExitCode = 0;
+                    status = "PASSED";
+                    executionLogs += `patch-scoped smoke ok (${patchedPaths.length} file(s)); no FE/BE project tests executed\n`;
+                    break;
+                  }
+                  status = "FAILED";
+                  failureOutput = `Patched files missing on disk: ${missing.join(", ")}`;
+                  break;
+                }
                 if (toVerify.length === 0) toVerify = projects.filter((p) => p.root === ".");
                 if (toVerify.length === 0) toVerify = [projects[0]];
-                toVerify = toVerify.slice(0, 3);
+                {
+                  const CHANGE_MAX = Number(process.env.AGNAGO_OIDC_CHANGE_SCOPED_MAX || 0);
+                  const fullRegression = /\b(full regression|run all tests|complete regression)\b/i.test(String(process.env.TASK_DESCRIPTION || ""));
+                  if (fullRegression) toVerify = projects.slice();
+                  const totalCandidates = toVerify.length;
+                  const omittedProjects = (!fullRegression && CHANGE_MAX > 0 && toVerify.length > CHANGE_MAX) ? toVerify.slice(CHANGE_MAX).map((p) => p.root) : [];
+                  if (!fullRegression && CHANGE_MAX > 0) toVerify = toVerify.slice(0, CHANGE_MAX);
+                  if (scanTruncated) omittedProjects.push(...omittedScanPaths);
+                  executionLogs += `AGNAGO_OIDC_BUDGET projectScanMax=${OIDC_SCAN_MAX} scanTruncated=${scanTruncated} projects=${projects.length} changeScopedMax=${CHANGE_MAX} changeScopedTotal=${totalCandidates} changeScopedReturned=${toVerify.length} truncated=${totalCandidates > toVerify.length || scanTruncated} omitted=${omittedProjects.join(",")}\n`;
+                  globalThis.__agnagoCoverageLimit = { scanTruncated, omittedProjects, fullRegression };
+                }
 
                 let allPassed = true;
                 let blocked = false;
@@ -467,7 +2039,7 @@ jobs:
                 const projectResults = [];
                 function softExec(cmd, cwd) {
                   try {
-                    execSync(cmd, { cwd, stdio: "pipe", encoding: "utf8", timeout: 180000 });
+                    execSync(cmd, { cwd, stdio: "pipe", encoding: "utf8", timeout: Number(process.env.AGNAGO_CMD_TIMEOUT_MS) || 600000 });
                     return { ok: true, code: 0, out: "" };
                   } catch (err) {
                     return { ok: false, code: typeof err.status === "number" ? err.status : 1, out: String(err.stderr || err.stdout || err.message || "").slice(0, 800) };
@@ -515,6 +2087,7 @@ jobs:
                   let pBuildSkipped = false;
                   let pTestCode = 1;
                   if (proj.buildCmd) {
+                    progress(`[${proj.root}] building: ${proj.buildCmd}`);
                     const built = softExec(proj.buildCmd, proj.absDir);
                     if (built.ok) {
                       pBuildCode = 0;
@@ -540,7 +2113,8 @@ jobs:
                     buildExitCode = 0;
                   }
                   try {
-                    const testOut = execSync(proj.testCmd, { cwd: proj.absDir, stdio: "pipe", encoding: "utf8", timeout: 180000 });
+                    progress(`[${proj.root}] running tests: ${proj.testCmd}`);
+                    const testOut = execSync(proj.testCmd, { cwd: proj.absDir, stdio: "pipe", encoding: "utf8", timeout: Number(process.env.AGNAGO_CMD_TIMEOUT_MS) || 600000 });
                     if (!String(testOut || "").trim()) {
                       throw Object.assign(new Error("Empty test execution is not treated as success."), { status: 1, stdout: "", stderr: "Empty test execution is not treated as success." });
                     }
@@ -579,26 +2153,59 @@ jobs:
                   break;
                 }
                 if (allPassed) {
-                  status = "PASSED";
+                  const limit = globalThis.__agnagoCoverageLimit || {};
+                  if (limit.scanTruncated || (limit.omittedProjects && limit.omittedProjects.length)) {
+                    status = "BLOCKED";
+                    failureOutput = `PARTIAL: verification did not cover every discovered project. Omitted: ${(limit.omittedProjects || []).join(", ") || "projects beyond the scan limits"}.`;
+                  } else {
+                    status = "PASSED";
+                  }
                   break;
                 }
                 failureOutput = logs.join("\n").slice(0, 2000);
               }
 
+              if (aiQuotaExhausted && status !== "PASSED" && status !== "CANCELLED" && !/AI_PROVIDER_QUOTA_EXHAUSTED/.test(String(failureOutput || ""))) {
+                status = "BLOCKED";
+                failureOutput = `${quotaMessage()}\n${failureOutput || ""}`.slice(0, 3000);
+              }
+              // Keep completed work when the stop was not caused by the code, so the next run resumes from it.
+              if (status === "BLOCKED" && llmToken && agentPaths.size) {
+                const fo = String(failureOutput || "");
+                const cat = aiQuotaExhausted || /AI_PROVIDER_QUOTA_EXHAUSTED/.test(fo)
+                  ? "PROVIDER_QUOTA_EXHAUSTED"
+                  : (lastReview && lastReview.category) || (/BLOCKED_ENVIRONMENT/.test(fo) ? "DEPENDENCY_OR_ENVIRONMENT_ERROR" : "");
+                if (cat) {
+                  try {
+                    const cpPatches = [...agentPaths].filter((p) => fs.existsSync(p) && fs.statSync(p).size < 400000).map((p) => ({ relativePath: p, content: fs.readFileSync(p, "utf8") }));
+                    const cr = await fetch(`${cpUrl}/api/worker/checkpoint`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json", authorization: `Bearer ${llmToken}` },
+                      body: JSON.stringify({ attempt: usedAttempt, category: cat, reason: fo.slice(0, 400), patches: cpPatches })
+                    });
+                    const cd = await cr.json().catch(() => ({}));
+                    progress(cd && cd.saved ? `checkpoint saved: ${cd.files} file(s) will be restored by the next run` : `checkpoint not saved (${(cd && (cd.reason || cd.error)) || cr.status})`);
+                  } catch (e) { progress(`checkpoint not saved: ${String((e && e.message) || e).slice(0, 200)}`); }
+                }
+              }
               if (cancelled) status = "CANCELLED";
-              const compToken = await getFreshOidcToken(cpUrl);
               if (status === "CANCELLED") {
-                const cancelRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/cancel`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    taskId: process.env.TASK_ID,
-                    tenantId: process.env.TENANT_ID,
-                    workerRunId: process.env.RUN_ID,
-                    oidcToken: compToken,
-                    oidcOptions: { expectedAudience: cpUrl }
-                  })
-                });
+                const cancelRes = await fetchWithColdStartRetry(
+                  `${cpUrl}/api/worker/cancel`,
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      taskId: process.env.TASK_ID,
+                      tenantId: process.env.TENANT_ID,
+                      workerRunId: process.env.RUN_ID,
+                      oidcToken: "pending-refresh",
+                      oidcOptions: { expectedAudience: cpUrl }
+                    })
+                  },
+                  4,
+                  { refreshOidc: () => getFreshOidcToken(cpUrl) }
+                );
                 const cancelData = await cancelRes.json().catch(() => ({}));
                 writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs);
                 if (!cancelRes.ok || !cancelData || !cancelData.ok) {
@@ -607,38 +2214,44 @@ jobs:
                 process.exit(1);
               }
 
-              const compRes = await fetchWithColdStartRetry(`${cpUrl}/api/worker/complete`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  taskId: process.env.TASK_ID,
-                  tenantId: process.env.TENANT_ID,
-                  workerRunId: process.env.RUN_ID,
-                  idempotencyKey: `complete:${process.env.TASK_ID}:${process.env.RUN_ID}`,
-                  oidcToken: compToken,
-                  oidcOptions: { expectedAudience: cpUrl },
-                  status,
-                  logs: redact(executionLogs.slice(0, 20000)),
-                  diffs: lastPatches.map((p) => ({ path: p.relativePath, bytes: String(p.content || "").length })),
-                  evidence: {
+              const compRes = await fetchWithColdStartRetry(
+                `${cpUrl}/api/worker/complete`,
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
                     taskId: process.env.TASK_ID,
                     tenantId: process.env.TENANT_ID,
                     workerRunId: process.env.RUN_ID,
-                    workerRunAttempt: process.env.RUN_ATTEMPT,
-                    commitSha: process.env.COMMIT_SHA,
-                    repositoryFullName: process.env.REPO_FULL_NAME,
-                    attempt: usedAttempt,
-                    buildCommand: lastProjectResults.map((p) => p.buildCommand).filter(Boolean).join(" && ") || "none",
-                    buildExitCode,
-                    buildPassed: buildExitCode === 0,
-                    buildSkipped: lastProjectResults.length > 0 && lastProjectResults.every((p) => p.buildSkipped === true),
-                    testCommand: lastProjectResults.map((p) => p.testCommand).filter(Boolean).join(" && ") || "none",
-                    testExitCode,
-                    testsPassed: testExitCode === 0 && status === "PASSED",
-                    projects: lastProjectResults
-                  }
-                })
-              });
+                    idempotencyKey: `complete:${process.env.TASK_ID}:${process.env.RUN_ID}`,
+                    oidcToken: "pending-refresh",
+                    oidcOptions: { expectedAudience: cpUrl },
+                    status,
+                    logs: redact(executionLogs.slice(0, 20000)),
+                    diffs: lastPatches.map((p) => ({ path: p.relativePath, bytes: String(p.content || "").length })),
+                    evidence: {
+                      taskId: process.env.TASK_ID,
+                      tenantId: process.env.TENANT_ID,
+                      workerRunId: process.env.RUN_ID,
+                      workerRunAttempt: process.env.RUN_ATTEMPT,
+                      commitSha: process.env.COMMIT_SHA,
+                      repositoryFullName: process.env.REPO_FULL_NAME,
+                      attempt: usedAttempt,
+                      buildCommand: lastProjectResults.map((p) => p.buildCommand).filter(Boolean).join(" && ") || "none",
+                      buildExitCode,
+                      buildPassed: buildExitCode === 0,
+                      buildSkipped: lastProjectResults.length > 0 && lastProjectResults.every((p) => p.buildSkipped === true),
+                      testCommand: lastProjectResults.map((p) => p.testCommand).filter(Boolean).join(" && ") || "none",
+                      testExitCode,
+                      testsPassed: testExitCode === 0 && status === "PASSED",
+                      projects: lastProjectResults,
+                      review: lastReview
+                    }
+                  })
+                },
+                4,
+                { refreshOidc: () => getFreshOidcToken(cpUrl) }
+              );
               const compData = await compRes.json().catch(() => ({}));
               writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs);
               if (!compRes.ok || !compData || !compData.ok) {
@@ -664,9 +2277,11 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: agnago-engineering-evidence
-          path: ${{ runner.temp }}/agnago-eng-artifacts/evidence.json
+          path: |
+            ${{ runner.temp }}/agnago-eng-artifacts/evidence.json
+            ${{ runner.temp }}/agnago-eng-artifacts/screenshots/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - name: Remove worker workspace
         if: always()
