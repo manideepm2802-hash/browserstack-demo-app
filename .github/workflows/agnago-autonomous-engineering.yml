@@ -783,7 +783,7 @@ jobs:
                         return `- DETECTED JS TEST RUNNER: Node built-in \`node --test\` (${mod}). No jest/vitest/mocha is installed. Use ONLY built-in \`node:test\` and \`node:assert/strict\` — do NOT use Jest globals (expect, jest.fn, toBe, toHaveBeenCalledWith). Match the module system (${mod}).`;
                       }
                     } catch {}
-                    return testsFor.examples.length === 0 ? "- No example test file was found next to the changed file. Do NOT stop to ask for test files — immediately create a new runnable test file using the repo's configured runner (or built-in node:test / pytest / go test / JUnit)." : "";
+                    return testsFor.examples.length === 0 ? "- No example test file was found next to the changed file. Do NOT stop to ask for test files — immediately create a new runnable test file using the repository configured runner (or built-in node:test / pytest / go test / JUnit)." : "";
                   })(),
                   "- One test case per expected behaviour and acceptance criterion, including failure, retry and edge cases.",
                   "- Render or call the changed code and assert real outcomes (mock network/API calls where the project already does); never assert on source text.",
