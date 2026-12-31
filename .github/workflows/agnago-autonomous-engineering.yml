@@ -661,7 +661,7 @@ jobs:
                   .filter((b) => !/^\s*\u25cf Console\b/.test(b))
                   .map((b) => b.split(/\n\s*\n(?=PASS |FAIL |Test Suites:)/)[0]);
                 for (const b of jest) blocks.push(b.trim().slice(0, 1200));
-                for (const m of text.matchAll(/^(?:FAILED .+|E\s{2,}.+|--- FAIL: .+|\[ERROR\] .+FAIL.+|Failures?:.+|.+ FAILED$)$/gm)) blocks.push(m[0].slice(0, 300));
+                for (const m of text.matchAll(/^(?:FAILED .+|E\s{2,}.+|--- FAIL: .+|\[ERROR\] .+FAIL.+|Failures?:.+|.+ FAILED$|not ok \d+ - .+|.*(?:SyntaxError|ReferenceError|TypeError|AssertionError|ERR_MODULE_NOT_FOUND|ERR_REQUIRE_ESM|Cannot find module).*)$/gm)) blocks.push(m[0].slice(0, 300));
                 const summary = (text.match(/^(Test Suites:.*|Tests:.*|=+ .*(failed|error).* =+|FAIL\s.*)$/gm) || []).slice(0, 6).join("\n");
                 const head = [...new Set(blocks)].slice(0, 6).join("\n\n");
                 const digest = head ? `${head}\n\n${summary}` : `${summary}\n${text.slice(-1500)}`;
@@ -771,6 +771,20 @@ jobs:
                   "",
                   "RULES:",
                   "- Use the test framework, file naming and location of the example test files in the chat (create a new test file next to them, or next to the changed file).",
+                  (() => {
+                    try {
+                      if (fs.existsSync("package.json")) {
+                        const pj = JSON.parse(fs.readFileSync("package.json", "utf8"));
+                        const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
+                        const mod = pj.type === "module" ? "ESM (import/export)" : "CommonJS (no \"type\":\"module\" — use require() or .mjs)";
+                        if (deps.vitest) return `- DETECTED JS TEST RUNNER: vitest (${mod}). Import from "vitest".`;
+                        if (deps.jest) return `- DETECTED JS TEST RUNNER: jest (${mod}).`;
+                        if (deps.mocha) return `- DETECTED JS TEST RUNNER: mocha (${mod}).`;
+                        return `- DETECTED JS TEST RUNNER: Node built-in \`node --test\` (${mod}). No jest/vitest/mocha is installed. Use ONLY built-in \`node:test\` and \`node:assert/strict\` — do NOT use Jest globals (expect, jest.fn, toBe, toHaveBeenCalledWith). Match the module system (${mod}).`;
+                      }
+                    } catch {}
+                    return testsFor.examples.length === 0 ? "- No example test file was found next to the changed file. Do NOT stop to ask for test files — immediately create a new runnable test file using the repo's configured runner (or built-in node:test / pytest / go test / JUnit)." : "";
+                  })(),
                   "- One test case per expected behaviour and acceptance criterion, including failure, retry and edge cases.",
                   "- Render or call the changed code and assert real outcomes (mock network/API calls where the project already does); never assert on source text.",
                   "- Copy the setup of the example tests (their imports, render helpers, providers, store and mocks). Do not construct framework classes or React components with `new`; their context/props wiring will be missing.",
