@@ -418,7 +418,14 @@ jobs:
             let evidenceOutcome = null;
             function writeEvidence(status, lastPatches, lastProjectResults, failureOutput, executionLogs) {
               const crypto = require("crypto");
-              const safePatches = (lastPatches || []).map((p) => ({ relativePath: p.relativePath, content: redact(p.content) }));
+              const safePatches = (lastPatches || []).map((p) => {
+                let original = null;
+                try {
+                  const rel = String(p.relativePath || "").replace(/"/g, "");
+                  if (rel) original = redact(execSync(`git show HEAD:"${rel}"`, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).slice(0, 150000));
+                } catch { original = null; }
+                return { relativePath: p.relativePath, content: redact(p.content), original };
+              });
               const patchSha256 = crypto.createHash("sha256").update(JSON.stringify(safePatches), "utf8").digest("hex");
               fs.mkdirSync(process.env.OUT_DIR, { recursive: true });
               fs.writeFileSync(
@@ -1926,6 +1933,98 @@ jobs:
                   const apiProbes = patchedPaths.filter((p) => /agnago-api-probe\.(mjs|cjs|js)$/i.test(p));
                   const dbProbes = patchedPaths.filter((p) => /agnago-db-probe\.(mjs|cjs|js)$/i.test(p));
                   const shotDir = path.join(process.env.OUT_DIR, "screenshots");
+
+                  // Auto-boot customer web app locally inside GitHub Actions (zero customer config)
+                  // when no external AGNAGO_APP_BASE_URL is configured and no explicit UI probe ran.
+                  if (testsOk && !process.env.AGNAGO_APP_BASE_URL && uiProbes.length === 0 && fs.existsSync(path.join(workRoot, "package.json"))) {
+                    try {
+                      const pj = JSON.parse(fs.readFileSync(path.join(workRoot, "package.json"), "utf8"));
+                      const startCmd = pj.scripts && (pj.scripts.start ? "npm start" : pj.scripts.dev ? "npm run dev" : "");
+                      if (startCmd) {
+                        const port = 4173;
+                        const { spawn } = require("child_process");
+                        const srv = spawn(startCmd, {
+                          cwd: workRoot,
+                          shell: true,
+                          detached: true,
+                          stdio: "ignore",
+                          env: { ...process.env, PORT: String(port), BROWSER: "none", CI: "true" },
+                        });
+                        const waitUp = async () => {
+                          for (let i = 0; i < 30; i++) {
+                            try {
+                              const r = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) });
+                              if (r.status < 500) return true;
+                            } catch {}
+                            await new Promise((r) => setTimeout(r, 1000));
+                          }
+                          return false;
+                        };
+                        try {
+                          const up = await waitUp();
+                          if (up) {
+                            progress(`auto-boot: app responded at http://127.0.0.1:${port}/`);
+                            fs.mkdirSync(shotDir, { recursive: true });
+                            // Capture live Playwright screenshot (desktop home).
+                            const pwDir = path.join(process.env.OUT_DIR, "pw-deps");
+                            fs.mkdirSync(pwDir, { recursive: true });
+                            if (!fs.existsSync(path.join(pwDir, "package.json"))) {
+                              fs.writeFileSync(path.join(pwDir, "package.json"), JSON.stringify({ name: "agnago-pw-deps", private: true }, null, 2));
+                            }
+                            const instPkg = softExecLocal("npm install --no-fund --no-audit playwright@1.49.1", pwDir, 240000);
+                            if (instPkg.ok) {
+                              softExecLocal("npx playwright install --with-deps chromium", pwDir, 300000);
+                              const shotScript = path.join(pwDir, "agnago-autoboot-shot.cjs");
+                              fs.writeFileSync(shotScript, `const { chromium } = require("playwright"); (async () => { const b = await chromium.launch(); const p = await b.newPage({ viewport: { width: 1280, height: 800 } }); await p.goto("http://127.0.0.1:${port}/", { waitUntil: "domcontentloaded", timeout: 20000 }); await p.screenshot({ path: ${JSON.stringify(path.join(shotDir, "home-desktop.png"))}, fullPage: true }); await b.close(); })().catch((e) => { console.error(e.message); process.exit(1); });`, "utf8");
+                              const shotRun = softExecLocal(`node "${shotScript}"`, pwDir, 120000);
+                              const shotCount = fs.existsSync(shotDir) ? fs.readdirSync(shotDir).filter((f) => /\.png$/i.test(f)).length : 0;
+                              lastProjectResults.push({
+                                root: ".",
+                                ecosystem: "playwright_ui",
+                                buildSkipped: true,
+                                buildStatus: "NOT_APPLICABLE",
+                                testCommand: "auto-boot playwright screenshot",
+                                testExitCode: shotRun.ok && shotCount > 0 ? 0 : 1,
+                                status: shotRun.ok && shotCount > 0 ? "PASSED" : "FAILED",
+                                screenshotCount: shotCount,
+                                screenshotDir: shotDir,
+                                note: shotRun.ok ? `Captured ${shotCount} live PNG(s) from auto-booted app` : String(shotRun.out || "").slice(0, 400),
+                              });
+                              executionLogs += `[auto-boot-playwright] exit=${shotRun.code} pngs=${shotCount}\n`;
+                            }
+                            // Live HTTP probe for any patched Next.js/API route (pages/api/*.js).
+                            const patchedApi = patchedPaths.filter((p) => /^pages\/api\/.+\.(js|ts|mjs)$/i.test(p) && !/\.test\.|\.spec\./i.test(p));
+                            for (const apiFile of patchedApi.slice(0, 3)) {
+                              const routePath = "/" + apiFile.replace(/^pages\//, "").replace(/\.(js|ts|mjs)$/i, "").replace(/\/index$/, "");
+                              try {
+                                const apiResp = await fetch(`http://127.0.0.1:${port}${routePath}`, { signal: AbortSignal.timeout(5000) });
+                                lastProjectResults.push({
+                                  root: ".",
+                                  ecosystem: "api_probe",
+                                  buildSkipped: true,
+                                  buildStatus: "NOT_APPLICABLE",
+                                  testCommand: `GET http://127.0.0.1:${port}${routePath}`,
+                                  testExitCode: apiResp.status < 500 ? 0 : 1,
+                                  status: apiResp.status < 500 ? "PASSED" : "FAILED",
+                                  note: `Live auto-boot API probe HTTP ${apiResp.status}`,
+                                });
+                                executionLogs += `[auto-boot-api] GET ${routePath} -> HTTP ${apiResp.status}\n`;
+                              } catch (ae) {
+                                executionLogs += `[auto-boot-api] GET ${routePath} failed: ${String((ae && ae.message) || ae)}\n`;
+                              }
+                            }
+                          } else {
+                            progress("auto-boot: app did not respond within 30s (needs DB/env secrets or build step); skipping live screenshot");
+                          }
+                        } finally {
+                          try { process.kill(-srv.pid); } catch { try { srv.kill("SIGTERM"); } catch {} }
+                        }
+                      }
+                    } catch (e) {
+                      progress(`auto-boot skipped: ${String((e && e.message) || e).slice(0, 160)}`);
+                    }
+                  }
+
                   if (testsOk && uiProbes.length > 0) {
                     fs.mkdirSync(shotDir, { recursive: true });
                     process.env.AGNAGO_SCREENSHOT_DIR = shotDir;
