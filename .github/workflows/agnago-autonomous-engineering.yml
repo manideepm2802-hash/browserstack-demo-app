@@ -770,6 +770,7 @@ jobs:
                   String(process.env.TASK_DESCRIPTION || "").slice(0, 6000),
                   "",
                   "RULES:",
+                  "- NEVER append or add test code inside an application source file. ALWAYS create a SEPARATE new test file (using a SEARCH/REPLACE block whose SEARCH section is empty) — for example: " + (testsFor.sources[0] || "path/to/file.js").replace(/\.(m?js|cjs|jsx|tsx?|ts)$/i, ".test.$1").replace(/\.py$/i, "_test.py").replace(/\.go$/i, "_test.go"),
                   "- Use the test framework, file naming and location of the example test files in the chat (create a new test file next to them, or next to the changed file).",
                   (() => {
                     try {
@@ -1156,8 +1157,29 @@ jobs:
                   const changedTests = [...agentPaths].filter((p) => agentTestRe.test(p) && !agentE2eRe.test(p));
                   if (agentResult.ok && changedSources.length && !changedTests.length && !aiQuotaExhausted && !cancelled) {
                     const examples = [...new Set(changedSources.flatMap((s) => nearbyTests(s)))].slice(0, 3);
+                    const sourceSnap = new Map();
+                    for (const s of changedSources.slice(0, 5)) { try { if (fs.existsSync(s)) sourceSnap.set(s, fs.readFileSync(s, "utf8")); } catch {} }
                     progress(`attempt ${attempt}: application code changed without a unit test; asking the agent to write tests (examples: ${examples.join(", ") || "none found"})`);
                     agentResult = await runCodingAgent(attempt, failureOutput, { sources: changedSources.slice(0, 5), examples });
+                    // Universal guard: if the agent appended test code into a source file instead of creating a separate test file, restore the clean source file.
+                    const testsAfter = [...agentPaths].filter((p) => agentTestRe.test(p) && !agentE2eRe.test(p));
+                    const testSyntaxRe = /\b(?:describe|it|test)\s*\(|\bdef\s+test_|\bfunc\s+Test[A-Z]|@Test\b|\[Fact\]|\[Theory\]/;
+                    if (!testsAfter.length && !aiQuotaExhausted && !cancelled) {
+                      const polluted = [];
+                      for (const [s, beforeText] of sourceSnap) {
+                        try {
+                          const afterText = fs.readFileSync(s, "utf8");
+                          const added = afterText.length > beforeText.length && testSyntaxRe.test(afterText) && !testSyntaxRe.test(beforeText);
+                          if (added) { fs.writeFileSync(s, beforeText, "utf8"); polluted.push(s); }
+                        } catch {}
+                      }
+                      if (polluted.length) {
+                        const target = (polluted[0] || "test").replace(/\.(m?js|cjs|jsx|tsx?|ts)$/i, ".test.$1").replace(/\.py$/i, "_test.py").replace(/\.go$/i, "_test.go");
+                        progress(`attempt ${attempt}: restored ${polluted.join(", ")} (agent appended tests into source file); retrying once with explicit separate test file ${target}`);
+                        const hint = `CRITICAL: Your previous attempt appended test code inside ${polluted.join(", ")}, which was reverted. Do NOT edit ${polluted.join(", ")}. Create a SEPARATE new test file at ${target} with an empty SEARCH section.`;
+                        agentResult = await runCodingAgent(attempt, hint, { sources: changedSources.slice(0, 5), examples });
+                      }
+                    }
                   }
                   if (aiQuotaExhausted && !(agentResult.ok && agentResult.patches.length)) {
                     status = "BLOCKED";
