@@ -2349,6 +2349,104 @@ jobs:
                 process.exit(1);
               }
 
+              // Universal auto-boot Playwright screenshot + live API probe for BOTH Aider and fallback PASS paths.
+              // Runs only when status === "PASSED", no PNG screenshot was captured yet, and repo has a Node web app.
+              try {
+                const autoShotDir = path.join(process.env.OUT_DIR, "screenshots");
+                const existingPngs = fs.existsSync(autoShotDir) ? fs.readdirSync(autoShotDir).filter((f) => /\.png$/i.test(f)) : [];
+                const pkgPath = path.join(process.cwd(), "package.json");
+                if (status === "PASSED" && existingPngs.length === 0 && !process.env.AGNAGO_APP_BASE_URL && fs.existsSync(pkgPath)) {
+                  const pj = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+                  const startCmd = pj.scripts && (pj.scripts.start ? "npm start" : pj.scripts.dev ? "npm run dev" : "");
+                  if (startCmd) {
+                    const port = 4173;
+                    const { spawn } = require("child_process");
+                    progress(`auto-boot: starting app (${startCmd}) on http://127.0.0.1:${port}/ for live UI + API verification`);
+                    const srv = spawn(startCmd, {
+                      cwd: process.cwd(),
+                      shell: true,
+                      detached: true,
+                      stdio: "ignore",
+                      env: { ...process.env, PORT: String(port), BROWSER: "none", CI: "true" },
+                    });
+                    const waitUp = async () => {
+                      for (let i = 0; i < 45; i++) {
+                        try {
+                          const r = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) });
+                          if (r.status < 500) return true;
+                        } catch {}
+                        await new Promise((r) => setTimeout(r, 1000));
+                      }
+                      return false;
+                    };
+                    try {
+                      const up = await waitUp();
+                      if (up) {
+                        progress(`auto-boot: app responded at http://127.0.0.1:${port}/`);
+                        fs.mkdirSync(autoShotDir, { recursive: true });
+                        const pwDir = path.join(process.env.OUT_DIR, "pw-deps");
+                        fs.mkdirSync(pwDir, { recursive: true });
+                        if (!fs.existsSync(path.join(pwDir, "package.json"))) {
+                          fs.writeFileSync(path.join(pwDir, "package.json"), JSON.stringify({ name: "agnago-pw-deps", private: true }, null, 2));
+                        }
+                        let pwOk = false;
+                        try {
+                          execSync("npm install --no-fund --no-audit playwright@1.49.1 && npx playwright install --with-deps chromium", { cwd: pwDir, stdio: "pipe", timeout: 300000 });
+                          pwOk = true;
+                        } catch (pe) {
+                          progress(`auto-boot: Playwright install skipped: ${String((pe && pe.message) || pe).slice(0, 140)}`);
+                        }
+                        if (pwOk) {
+                          const shotScript = path.join(pwDir, "capture.cjs");
+                          const outPng = path.join(autoShotDir, "auto-boot-home.png");
+                          fs.writeFileSync(shotScript, `const { chromium } = require("playwright"); (async () => { const b = await chromium.launch({ headless: true }); try { const p = await b.newPage({ viewport: { width: 1280, height: 800 } }); await p.goto(${JSON.stringify(`http://127.0.0.1:${port}/`)}, { waitUntil: "networkidle", timeout: 30000 }); await p.screenshot({ path: ${JSON.stringify(outPng)}, fullPage: false }); } finally { await b.close(); } })().catch((e) => { console.error(e); process.exit(1); });`, "utf8");
+                          let shotExit = 1;
+                          try { execSync(`node "${shotScript}"`, { cwd: pwDir, stdio: "pipe", timeout: 60000 }); shotExit = 0; } catch {}
+                          const shotCount = fs.existsSync(autoShotDir) ? fs.readdirSync(autoShotDir).filter((f) => /\.png$/i.test(f)).length : 0;
+                          lastProjectResults.push({
+                            root: ".",
+                            ecosystem: "playwright_ui",
+                            buildSkipped: true,
+                            buildStatus: "NOT_APPLICABLE",
+                            testCommand: "auto-boot playwright screenshot",
+                            testExitCode: shotExit === 0 && shotCount > 0 ? 0 : 1,
+                            status: shotExit === 0 && shotCount > 0 ? "PASSED" : "FAILED",
+                            note: shotExit === 0 && shotCount > 0 ? `Captured ${shotCount} live PNG(s) from auto-booted app` : "Playwright screenshot capture failed",
+                          });
+                          progress(`auto-boot: Playwright captured ${shotCount} PNG screenshot(s)`);
+                        }
+                        const apiFiles = (lastPatches || []).map((p) => String(p.relativePath || "")).filter((p) => /^pages\/api\/.+\.(js|ts|mjs)$/i.test(p) && !/\.test\.|\.spec\./i.test(p));
+                        for (const apiFile of apiFiles.slice(0, 3)) {
+                          const routePath = "/" + apiFile.replace(/^pages\//, "").replace(/\.(js|ts|mjs)$/i, "").replace(/\/index$/, "");
+                          try {
+                            const apiResp = await fetch(`http://127.0.0.1:${port}${routePath}`, { signal: AbortSignal.timeout(5000) });
+                            lastProjectResults.push({
+                              root: ".",
+                              ecosystem: "api_probe",
+                              buildSkipped: true,
+                              buildStatus: "NOT_APPLICABLE",
+                              testCommand: `GET http://127.0.0.1:${port}${routePath}`,
+                              testExitCode: apiResp.status < 500 ? 0 : 1,
+                              status: apiResp.status < 500 ? "PASSED" : "FAILED",
+                              note: `Live auto-boot API probe HTTP ${apiResp.status}`,
+                            });
+                            progress(`auto-boot: API probe GET ${routePath} -> HTTP ${apiResp.status}`);
+                          } catch (ae) {
+                            progress(`auto-boot: API probe GET ${routePath} failed: ${String((ae && ae.message) || ae).slice(0, 120)}`);
+                          }
+                        }
+                      } else {
+                        progress("auto-boot: app did not respond within 45s (may require build or env secrets); continuing with unit results");
+                      }
+                    } finally {
+                      try { process.kill(-srv.pid); } catch { try { srv.kill("SIGTERM"); } catch {} }
+                    }
+                  }
+                }
+              } catch (abErr) {
+                progress(`auto-boot skipped: ${String((abErr && abErr.message) || abErr).slice(0, 160)}`);
+              }
+
               const compRes = await fetchWithColdStartRetry(
                 `${cpUrl}/api/worker/complete`,
                 {
