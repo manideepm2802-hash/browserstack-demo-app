@@ -2357,20 +2357,30 @@ jobs:
                 const pkgPath = path.join(process.cwd(), "package.json");
                 if (status === "PASSED" && existingPngs.length === 0 && !process.env.AGNAGO_APP_BASE_URL && fs.existsSync(pkgPath)) {
                   const pj = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-                  const startCmd = pj.scripts && (pj.scripts.start ? "npm start" : pj.scripts.dev ? "npm run dev" : "");
+                  // Prefer dev server so frameworks like Next.js/Vite/Nuxt boot without requiring a prior production build.
+                  const devScript = pj.scripts && pj.scripts.dev ? String(pj.scripts.dev) : "";
+                  const startScript = pj.scripts && pj.scripts.start ? String(pj.scripts.start) : "";
+                  const isNextDev = /\bnext\s+dev\b/.test(devScript);
+                  const isViteDev = /\bvite\b/.test(devScript);
+                  const startCmd = devScript
+                    ? (isNextDev ? "npm run dev -- -p 4173 -H 127.0.0.1" : isViteDev ? "npm run dev -- --port 4173 --host 127.0.0.1" : "npm run dev")
+                    : (startScript ? "npm start" : "");
                   if (startCmd) {
                     const port = 4173;
                     const { spawn } = require("child_process");
                     progress(`auto-boot: starting app (${startCmd}) on http://127.0.0.1:${port}/ for live UI + API verification`);
+                    let bootLog = "";
                     const srv = spawn(startCmd, {
                       cwd: process.cwd(),
                       shell: true,
                       detached: true,
-                      stdio: "ignore",
-                      env: { ...process.env, PORT: String(port), BROWSER: "none", CI: "true" },
+                      stdio: ["ignore", "pipe", "pipe"],
+                      env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", BROWSER: "none", CI: "true" },
                     });
+                    if (srv.stdout) srv.stdout.on("data", (d) => { bootLog = (bootLog + d.toString()).slice(-800); });
+                    if (srv.stderr) srv.stderr.on("data", (d) => { bootLog = (bootLog + d.toString()).slice(-800); });
                     const waitUp = async () => {
-                      for (let i = 0; i < 45; i++) {
+                      for (let i = 0; i < 60; i++) {
                         try {
                           const r = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) });
                           if (r.status < 500) return true;
@@ -2436,7 +2446,7 @@ jobs:
                           }
                         }
                       } else {
-                        progress("auto-boot: app did not respond within 45s (may require build or env secrets); continuing with unit results");
+                        progress(`auto-boot: app did not respond within 60s; last output: ${bootLog.replace(/\s+/g, " ").trim().slice(-300) || "no output"}`);
                       }
                     } finally {
                       try { process.kill(-srv.pid); } catch { try { srv.kill("SIGTERM"); } catch {} }
