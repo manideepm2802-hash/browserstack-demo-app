@@ -668,7 +668,7 @@ jobs:
                   .filter((b) => !/^\s*\u25cf Console\b/.test(b))
                   .map((b) => b.split(/\n\s*\n(?=PASS |FAIL |Test Suites:)/)[0]);
                 for (const b of jest) blocks.push(b.trim().slice(0, 1200));
-                for (const m of text.matchAll(/^(?:FAILED .+|E\s{2,}.+|--- FAIL: .+|\[ERROR\] .+FAIL.+|Failures?:.+|.+ FAILED$|not ok \d+ - .+|.*(?:SyntaxError|ReferenceError|TypeError|AssertionError|ERR_MODULE_NOT_FOUND|ERR_REQUIRE_ESM|Cannot find module).*)$/gm)) blocks.push(m[0].slice(0, 300));
+                for (const m of text.matchAll(/^(?:FAILED .+|E\s{2,}.+|--- FAIL: .+|\[ERROR\] .+FAIL.+|Failures?:.+|.+ FAILED$|not ok \d+ - .+|.*(?:SyntaxError|ReferenceError|TypeError|AssertionError|ERR_IMPORT_ATTRIBUTE_MISSING|ERR_UNKNOWN_FILE_EXTENSION|ERR_MODULE_NOT_FOUND|ERR_REQUIRE_ESM|Cannot find module).*)$/gm)) blocks.push(m[0].slice(0, 600));
                 const summary = (text.match(/^(Test Suites:.*|Tests:.*|=+ .*(failed|error).* =+|FAIL\s.*)$/gm) || []).slice(0, 6).join("\n");
                 const head = [...new Set(blocks)].slice(0, 6).join("\n\n");
                 const digest = head ? `${head}\n\n${summary}` : `${summary}\n${text.slice(-1500)}`;
@@ -1020,7 +1020,7 @@ jobs:
                     const text = String(b.full || b.out);
                     progress(`new tests on the original code: exit ${b.code}`);
                     if (b.ok) continue;
-                    if (/Cannot find module|does not provide an export|is not exported|SyntaxError|TS\d{4}:|is not a function|ReferenceError|ImportError|ModuleNotFoundError/.test(text)) inconclusive = true;
+                    if (/Cannot find module|does not provide an export|is not exported|SyntaxError|TS\d{4}:|is not a function|ReferenceError|ImportError|ModuleNotFoundError|ERR_IMPORT_ATTRIBUTE_MISSING|ERR_UNKNOWN_FILE_EXTENSION/.test(text)) inconclusive = true;
                     else reproduced = true;
                   }
                 } catch (e) {
