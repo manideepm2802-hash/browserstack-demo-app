@@ -1,4 +1,4 @@
-import offersData from '../../src/constants/offers.json';
+import offersData from '../../src/constants/offers.json' with { type: 'json' };
 
 /**
  * @swagger
@@ -26,8 +26,8 @@ import offersData from '../../src/constants/offers.json';
  */
 export default (req, res) => {
   const userName = req.query['userName'];
-  const latitude = parseInt(req.query['latitude'], 10);
-  const longitude = parseInt(req.query['longitude'], 10);
+  const latitude = parseFloat(req.query['latitude']);
+  const longitude = parseFloat(req.query['longitude']);
   let city = '';
 
   const citiesCoords = {
