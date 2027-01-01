@@ -256,7 +256,7 @@ jobs:
           tar --exclude='.env' --exclude='.env.*' --exclude='*.pem' --exclude='node_modules' -cf - . | tar -xf - -C "${WORK_DIR}"
           cd "${WORK_DIR}"
 
-          node -e '
+          node <<'AGNAGO_RUNNER_EOF'
             const fs = require("fs");
             const path = require("path");
             const { execSync } = require("child_process");
@@ -2503,7 +2503,7 @@ jobs:
               console.error(e.message);
               process.exit(1);
             });
-          '
+          AGNAGO_RUNNER_EOF
 
       - name: Upload engineering evidence
         if: always()
