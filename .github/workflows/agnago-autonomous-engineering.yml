@@ -2399,9 +2399,15 @@ jobs:
                         if (!fs.existsSync(path.join(pwDir, "package.json"))) {
                           fs.writeFileSync(path.join(pwDir, "package.json"), JSON.stringify({ name: "agnago-pw-deps", private: true }, null, 2));
                         }
+                        // Reuse GitHub Actions pre-installed Chrome/Chromium via lightweight playwright-core (avoids 5m+ --with-deps apt-get timeout).
+                        const sysChrome = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"].find((c) => fs.existsSync(c)) || "";
                         let pwOk = false;
                         try {
-                          execSync("npm install --no-fund --no-audit playwright@1.49.1 && npx playwright install --with-deps chromium", { cwd: pwDir, stdio: "pipe", timeout: 300000 });
+                          if (sysChrome) {
+                            execSync("npm install --no-fund --no-audit playwright-core@1.49.1", { cwd: pwDir, stdio: "pipe", timeout: 120000 });
+                          } else {
+                            execSync("npm install --no-fund --no-audit playwright@1.49.1 && npx playwright install chromium", { cwd: pwDir, stdio: "pipe", timeout: 240000 });
+                          }
                           pwOk = true;
                         } catch (pe) {
                           progress(`auto-boot: Playwright install skipped: ${String((pe && pe.message) || pe).slice(0, 140)}`);
@@ -2409,7 +2415,9 @@ jobs:
                         if (pwOk) {
                           const shotScript = path.join(pwDir, "capture.cjs");
                           const outPng = path.join(autoShotDir, "auto-boot-home.png");
-                          fs.writeFileSync(shotScript, `const { chromium } = require("playwright"); (async () => { const b = await chromium.launch({ headless: true }); try { const p = await b.newPage({ viewport: { width: 1280, height: 800 } }); await p.goto(${JSON.stringify(`http://127.0.0.1:${port}/`)}, { waitUntil: "networkidle", timeout: 30000 }); await p.screenshot({ path: ${JSON.stringify(outPng)}, fullPage: false }); } finally { await b.close(); } })().catch((e) => { console.error(e); process.exit(1); });`, "utf8");
+                          const pwPkg = sysChrome ? "playwright-core" : "playwright";
+                          const launchOpts = sysChrome ? `{ headless: true, executablePath: ${JSON.stringify(sysChrome)} }` : `{ headless: true }`;
+                          fs.writeFileSync(shotScript, `const { chromium } = require(${JSON.stringify(pwPkg)}); (async () => { const b = await chromium.launch(${launchOpts}); try { const p = await b.newPage({ viewport: { width: 1280, height: 800 } }); await p.goto(${JSON.stringify(`http://127.0.0.1:${port}/`)}, { waitUntil: "networkidle", timeout: 30000 }); await p.screenshot({ path: ${JSON.stringify(outPng)}, fullPage: false }); } finally { await b.close(); } })().catch((e) => { console.error(e); process.exit(1); });`, "utf8");
                           let shotExit = 1;
                           try { execSync(`node "${shotScript}"`, { cwd: pwDir, stdio: "pipe", timeout: 60000 }); shotExit = 0; } catch {}
                           const shotCount = fs.existsSync(autoShotDir) ? fs.readdirSync(autoShotDir).filter((f) => /\.png$/i.test(f)).length : 0;
