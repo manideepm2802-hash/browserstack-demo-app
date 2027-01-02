@@ -1199,14 +1199,61 @@ jobs:
                     implRes = { ok: true, status: 200 };
                   } else {
                     const agentText = String(agentResult.error || "");
-                    const looksAlreadySatisfied =
-                      !agentResult.unavailable &&
-                      /(already\s+(in\s+place|implemented|satisfied|present|fixed|exists?|covers?)|no\s+(application\s+|code\s+)?changes?\s+(are\s+|is\s+)?(needed|required|necessary))/i.test(agentText) &&
-                      !/(could you please clarify|need more details|which file\(s\) should i|task is still just)/i.test(agentText);
-                    if (looksAlreadySatisfied) {
+                    let agentVerdict = "";
+                    if (!agentResult.unavailable && agentText.trim().length > 12) {
+                      const regexSatisfied =
+                        /(already\s+(in\s+place|implemented|satisfied|present|fixed|exists?|covers?|handles?|preserves?|validates?|enforces?|supports?|passes?|working|correct|done)|is\s+not\s+present\s+in\s+the\s+current\s+code|run\s+the\s+existing\s+test\s+suite|no\s+(application\s+|code\s+)?changes?\s+(are\s+|is\s+)?(needed|required|necessary))/i.test(agentText) &&
+                        !/(could you please clarify|need more details|which file\(s\) should i|task is still just)/i.test(agentText);
+                      if (regexSatisfied) {
+                        agentVerdict = "ALREADY_SATISFIED";
+                      } else {
+                        // Semantic AI classification using the customer's own BYOK model (no brittle regex guessing).
+                        try {
+                          const clsRes = await fetchWithColdStartRetry(
+                            `${cpUrl}/api/worker/llm/v1/chat/completions`,
+                            {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
+                                messages: [
+                                  {
+                                    role: "user",
+                                    content:
+                                      "Classify this coding agent message when it exited 0 with zero file edits. " +
+                                      "Reply with EXACTLY ONE word: ALREADY_SATISFIED, NEEDS_CLARIFICATION, or NEEDS_EDIT.\n" +
+                                      "- ALREADY_SATISFIED: agent says the requested behavior is already in place / fixed / no code change is needed.\n" +
+                                      "- NEEDS_CLARIFICATION: agent says the task description is too vague and asks what to do.\n" +
+                                      "- NEEDS_EDIT: otherwise (agent failed to edit or hit an issue).\n\n" +
+                                      agentText.slice(-1500),
+                                  },
+                                ],
+                                max_tokens: 16,
+                                temperature: 0,
+                              }),
+                            },
+                            1,
+                            { timeoutMs: 20000, refreshOidc: () => getFreshOidcToken(cpUrl) }
+                          );
+                          const clsJson = await clsRes.json().catch(() => ({}));
+                          const rawVerdict = String(clsJson?.choices?.[0]?.message?.content || "").toUpperCase();
+                          if (rawVerdict.includes("ALREADY_SATISFIED")) agentVerdict = "ALREADY_SATISFIED";
+                          else if (rawVerdict.includes("NEEDS_CLARIFICATION")) agentVerdict = "NEEDS_CLARIFICATION";
+                          else if (rawVerdict.includes("NEEDS_EDIT")) agentVerdict = "NEEDS_EDIT";
+                          if (agentVerdict) progress(`attempt ${attempt}: AI classified zero-edit agent message as ${agentVerdict}`);
+                        } catch {
+                          /* fail open to single-shot AI patch fallback */
+                        }
+                      }
+                    }
+                    if (agentVerdict === "ALREADY_SATISFIED") {
                       progress(`attempt ${attempt}: coding agent confirmed requirement is already implemented — skipping code patch and proceeding directly to QA verification`);
                       impl = { ok: true, patches: [], alreadyImplemented: true, summary: agentText.slice(0, 300) };
                       implRes = { ok: true, status: 200 };
+                    } else if (agentVerdict === "NEEDS_CLARIFICATION") {
+                      status = "BLOCKED";
+                      failureOutput = `TASK_NEEDS_CLARIFICATION: ${agentText.slice(0, 1200)}`;
+                      progress(`attempt ${attempt}: coding agent asked for task clarification — stopping instead of timing out`);
+                      break;
                     } else {
                       if (agentResult.unavailable) agentUnavailable = true;
                       progress(`attempt ${attempt}: coding agent produced no usable change (${agentText.slice(0, 300) || "no edits"}); falling back to single-shot AI patch`);
