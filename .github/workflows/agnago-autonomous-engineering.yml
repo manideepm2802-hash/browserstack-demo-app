@@ -1197,8 +1197,19 @@ jobs:
                     impl = agentResult;
                     implRes = { ok: true, status: 200 };
                   } else {
-                    if (agentResult.unavailable) agentUnavailable = true;
-                    progress(`attempt ${attempt}: coding agent produced no usable change (${String(agentResult.error || "no edits").slice(0, 300)}); falling back to single-shot AI patch`);
+                    const agentText = String(agentResult.error || "");
+                    const looksAlreadySatisfied =
+                      !agentResult.unavailable &&
+                      /(already\s+(in\s+place|implemented|satisfied|present|fixed|exists?|covers?)|no\s+(application\s+|code\s+)?changes?\s+(are\s+|is\s+)?(needed|required|necessary))/i.test(agentText) &&
+                      !/(could you please clarify|need more details|which file\(s\) should i|task is still just)/i.test(agentText);
+                    if (looksAlreadySatisfied) {
+                      progress(`attempt ${attempt}: coding agent confirmed requirement is already implemented — skipping code patch and proceeding directly to QA verification`);
+                      impl = { ok: true, patches: [], alreadyImplemented: true, summary: agentText.slice(0, 300) };
+                      implRes = { ok: true, status: 200 };
+                    } else {
+                      if (agentResult.unavailable) agentUnavailable = true;
+                      progress(`attempt ${attempt}: coding agent produced no usable change (${agentText.slice(0, 300) || "no edits"}); falling back to single-shot AI patch`);
+                    }
                   }
                 }
                 if (cancelled) {
